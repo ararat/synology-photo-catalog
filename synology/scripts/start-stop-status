@@ -1,0 +1,107 @@
+#!/bin/sh
+# DSM 7 service lifecycle script for PhotoCatalog (DS418play / apollolake)
+
+PACKAGE="PhotoCatalog"
+BIN="${SYNOPKG_PKGDEST}/bin/synology-photo-catalog"
+VAR_DIR="${SYNOPKG_PKGVAR}"
+CONFIG_FILE="${VAR_DIR}/config.env"
+DB_FILE="${VAR_DIR}/photos.db"
+PID_FILE="${VAR_DIR}/photo-catalog.pid"
+LOG_FILE="${VAR_DIR}/photo-catalog.log"
+
+# Defaults (override in ${SYNOPKG_PKGVAR}/config.env)
+BIND_ADDR="0.0.0.0:8088"
+IO_THREADS="2"
+SCAN_ROOTS="/volume1/photo"
+
+if [ -f "${CONFIG_FILE}" ]; then
+    . "${CONFIG_FILE}"
+fi
+
+is_running() {
+    if [ -f "${PID_FILE}" ]; then
+        PID=$(cat "${PID_FILE}")
+        if [ -n "${PID}" ] && kill -0 "${PID}" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+start_daemon() {
+    if is_running; then
+        return 0
+    fi
+
+    # Build --roots arguments from comma-separated SCAN_ROOTS (preserves spaces in folder names).
+    # Never silently drop a root if permissions aren't ready yet so the UI shows the real error.
+    set -- serve \
+        --bind "${BIND_ADDR}" \
+        --database "${DB_FILE}" \
+        --io-threads "${IO_THREADS}"
+
+    OLD_IFS="${IFS}"
+    IFS=","
+    for r in ${SCAN_ROOTS}; do
+        # Trim leading/trailing whitespace
+        trimmed=$(echo "${r}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        if [ -n "${trimmed}" ]; then
+            set -- "$@" --roots "${trimmed}"
+        fi
+    done
+    IFS="${OLD_IFS}"
+
+    # Run at low CPU priority so DSM & other NAS services stay responsive
+    nice -n 10 "${BIN}" "$@" >> "${LOG_FILE}" 2>&1 &
+
+    echo $! > "${PID_FILE}"
+    sleep 1
+    if is_running; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+stop_daemon() {
+    if is_running; then
+        PID=$(cat "${PID_FILE}")
+        kill "${PID}" 2>/dev/null
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            if ! kill -0 "${PID}" 2>/dev/null; then
+                break
+            fi
+            sleep 1
+        done
+        if kill -0 "${PID}" 2>/dev/null; then
+            kill -9 "${PID}" 2>/dev/null
+        fi
+    fi
+    rm -f "${PID_FILE}"
+    return 0
+}
+
+case "$1" in
+    start)
+        start_daemon
+        exit $?
+        ;;
+    stop)
+        stop_daemon
+        exit $?
+        ;;
+    status)
+        if is_running; then
+            exit 0
+        else
+            exit 3
+        fi
+        ;;
+    log)
+        echo "${LOG_FILE}"
+        exit 0
+        ;;
+    *)
+        exit 1
+        ;;
+esac

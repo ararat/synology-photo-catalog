@@ -1,0 +1,19 @@
+#!/bin/sh
+# Apply updated DSM 7 upgrade wizard values to config.env while preserving photos.db
+CONFIG_FILE="${SYNOPKG_PKGVAR}/config.env"
+PORT="${wizard_port:-8088}"
+THREADS="${wizard_io_threads:-2}"
+VOL="${wizard_volume:-/volume1}"
+SHARE="${wizard_share_name:-photo}"
+ROOT_PATH="${VOL}/${SHARE}"
+
+if [ -n "${wizard_share_name}" ]; then
+    cat > "${CONFIG_FILE}" <<EOF
+# PhotoCatalog configuration (Read-Only NAS Scanner)
+# DSM 7 data-share resource worker grants the "PhotoCatalog" account READ-ONLY access.
+BIND_ADDR="0.0.0.0:${PORT}"
+IO_THREADS="${THREADS}"
+SCAN_ROOTS="${ROOT_PATH}"
+EOF
+fi
+exit 0

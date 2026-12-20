@@ -1,0 +1,1166 @@
+//! SQLite catalog & deduplication database tuned for Synology NAS (low RAM,
+//! WAL mode, batched transactions, `scan_id` watermark pruning, and fast
+//! exact + cross-format duplicate queries).
+
+use anyhow::Result;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::formats::{canonical_format_label, FormatCategory};
+use crate::metadata::PhotoMetadata;
+use crate::scanner::ScanEntry;
+
+/// A fully inspected file ready to be upserted into SQLite.
+#[derive(Debug, Clone)]
+pub struct IndexedPhoto {
+    pub entry: ScanEntry,
+    pub metadata: PhotoMetadata,
+    pub partial_hash: u128,
+    pub full_hash: Option<u128>,
+}
+
+/// Serializable photo record returned by API & Web UI endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhotoRecord {
+    pub id: i64,
+    pub path: String,
+    pub dir_path: String,
+    pub file_name: String,
+    pub stem: String,
+    pub extension: String,
+    pub format_label: String,
+    pub format_category: FormatCategory,
+    pub size: u64,
+    pub modified_time: i64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub date_taken: Option<String>,
+    pub year_taken: Option<i32>,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub lens_model: Option<String>,
+    pub iso: Option<u32>,
+    pub aperture: Option<f64>,
+    pub shutter_speed: Option<String>,
+    pub focal_length_mm: Option<f64>,
+    pub gps_lat: Option<f64>,
+    pub gps_lon: Option<f64>,
+}
+
+/// A group of byte-for-byte identical files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExactDuplicateGroup {
+    pub hash: String,
+    pub size: u64,
+    pub wasted_bytes: u64,
+    pub file_count: usize,
+    pub files: Vec<PhotoRecord>,
+}
+
+/// A group of files representing the same image in different formats (e.g. `JPG + CR2`, `JPG + PSD`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FormatDuplicateGroup {
+    pub group_id: String,
+    pub match_reason: String,
+    pub formats: Vec<String>,
+    pub format_pair: String,
+    pub categories: Vec<String>,
+    pub total_size: u64,
+    pub file_count: usize,
+    pub files: Vec<PhotoRecord>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct ExactDupFilter {
+    pub path_contains: Option<String>,
+    pub min_size: Option<u64>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExactDupPage {
+    pub total_groups: usize,
+    pub total_duplicate_files: usize,
+    pub total_wasted_bytes: u64,
+    pub groups: Vec<ExactDuplicateGroup>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct FormatDupFilter {
+    pub path_contains: Option<String>,
+    /// Filter by format or pair substring, e.g. `"PSD"`, `"RAW"`, `"JPG + PSD"`, `"CR2"`.
+    pub format_filter: Option<String>,
+    /// Filter by match reason: `"stem_and_exif"`, `"same_folder_stem"`, or `"exif_match"`.
+    pub match_reason: Option<String>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FormatDupPage {
+    pub total_groups: usize,
+    pub total_files: usize,
+    pub total_size: u64,
+    pub groups: Vec<FormatDuplicateGroup>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct CatalogFilter {
+    pub q: Option<String>,
+    pub category: Option<String>,
+    pub extension: Option<String>,
+    pub camera: Option<String>,
+    pub year: Option<i32>,
+    pub min_size: Option<u64>,
+    pub sort: Option<String>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogPage {
+    pub total_matches: usize,
+    pub photos: Vec<PhotoRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BucketCount {
+    pub label: String,
+    pub count: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogStats {
+    pub total_files: u64,
+    pub total_bytes: u64,
+    pub files_with_exif: u64,
+    pub files_hashed: u64,
+    pub exact_duplicate_groups: u64,
+    pub exact_duplicate_files: u64,
+    pub exact_wasted_bytes: u64,
+    pub format_duplicate_groups: u64,
+    pub format_duplicate_files: u64,
+    pub by_category: Vec<BucketCount>,
+    pub by_extension: Vec<BucketCount>,
+    pub by_year: Vec<BucketCount>,
+    pub by_camera: Vec<BucketCount>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScanHistoryRow {
+    pub id: i64,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+    pub status: String,
+    pub roots: Vec<String>,
+    pub files_scanned: u64,
+    pub files_new_or_changed: u64,
+    pub files_full_hashed: u64,
+    pub stale_pruned: u64,
+}
+
+/// SQLite database wrapper.
+pub struct Database {
+    conn: Connection,
+}
+
+impl Database {
+    /// Open or create a SQLite catalog database tuned for NAS workloads.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "cache_size", -64000)?; // 64 MB
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "mmap_size", 134_217_728i64)?; // 128 MB
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+
+        let db = Self { conn };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    /// Create an in-memory database for unit tests.
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let db = Self { conn };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS scans (
+                id INTEGER PRIMARY KEY,
+                started_at INTEGER NOT NULL,
+                finished_at INTEGER,
+                status TEXT NOT NULL,
+                roots TEXT NOT NULL,
+                files_scanned INTEGER NOT NULL DEFAULT 0,
+                files_new_or_changed INTEGER NOT NULL DEFAULT 0,
+                files_full_hashed INTEGER NOT NULL DEFAULT 0,
+                stale_pruned INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS images (
+                id INTEGER PRIMARY KEY,
+                path TEXT UNIQUE NOT NULL,
+                root_path TEXT NOT NULL,
+                dir_path TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                stem TEXT NOT NULL,
+                extension TEXT NOT NULL,
+                format_category TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                modified_time INTEGER NOT NULL,
+                last_seen_scan_id INTEGER NOT NULL DEFAULT 0,
+                partial_hash BLOB,
+                file_hash BLOB,
+                width INTEGER,
+                height INTEGER,
+                orientation INTEGER,
+                date_taken TEXT,
+                year_taken INTEGER,
+                camera_make TEXT,
+                camera_model TEXT,
+                lens_model TEXT,
+                iso INTEGER,
+                aperture REAL,
+                shutter_speed TEXT,
+                focal_length_mm REAL,
+                gps_lat REAL,
+                gps_lon REAL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_images_size ON images(file_size);
+            CREATE INDEX IF NOT EXISTS idx_images_partial
+                ON images(file_size, partial_hash) WHERE partial_hash IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_images_exact_dedup
+                ON images(file_size, file_hash) WHERE file_hash IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_images_dir_stem ON images(dir_path, stem);
+            CREATE INDEX IF NOT EXISTS idx_images_exif_match
+                ON images(date_taken, camera_model) WHERE date_taken IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_images_root_scan
+                ON images(root_path, last_seen_scan_id);
+            CREATE INDEX IF NOT EXISTS idx_images_year ON images(year_taken);
+            CREATE INDEX IF NOT EXISTS idx_images_camera ON images(camera_model);
+            CREATE INDEX IF NOT EXISTS idx_images_category ON images(format_category);
+            ",
+        )?;
+        Ok(())
+    }
+
+    /// Record the start of a new scan and return its monotonic `scan_id`.
+    pub fn start_scan_record(&self, roots: &[String]) -> Result<i64> {
+        let now = now_unix_secs();
+        let roots_json = serde_json::to_string(roots)?;
+        self.conn.execute(
+            "INSERT INTO scans (started_at, status, roots) VALUES (?1, 'running', ?2)",
+            params![now, roots_json],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Update a scan record when it completes, cancels, or fails.
+    pub fn finish_scan_record(
+        &self,
+        scan_id: i64,
+        status: &str,
+        files_scanned: u64,
+        files_new_or_changed: u64,
+        files_full_hashed: u64,
+        stale_pruned: u64,
+    ) -> Result<()> {
+        let now = now_unix_secs();
+        self.conn.execute(
+            "UPDATE scans
+             SET finished_at = ?1,
+                 status = ?2,
+                 files_scanned = ?3,
+                 files_new_or_changed = ?4,
+                 files_full_hashed = ?5,
+                 stale_pruned = ?6
+             WHERE id = ?7",
+            params![
+                now,
+                status,
+                files_scanned as i64,
+                files_new_or_changed as i64,
+                files_full_hashed as i64,
+                stale_pruned as i64,
+                scan_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// List recent scans ordered newest first.
+    pub fn get_scan_history(&self, limit: usize) -> Result<Vec<ScanHistoryRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, started_at, finished_at, status, roots,
+                    files_scanned, files_new_or_changed, files_full_hashed, stale_pruned
+             FROM scans
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let roots_str: String = row.get(4)?;
+            let roots: Vec<String> = serde_json::from_str(&roots_str).unwrap_or_default();
+            Ok(ScanHistoryRow {
+                id: row.get(0)?,
+                started_at: row.get(1)?,
+                finished_at: row.get(2)?,
+                status: row.get(3)?,
+                roots,
+                files_scanned: row.get::<_, i64>(5)? as u64,
+                files_new_or_changed: row.get::<_, i64>(6)? as u64,
+                files_full_hashed: row.get::<_, i64>(7)? as u64,
+                stale_pruned: row.get::<_, i64>(8)? as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Preload `(path -> (file_size, modified_time))` once so workers skip unchanged files in RAM.
+    pub fn load_cache_map(&self) -> Result<HashMap<String, (u64, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, file_size, modified_time FROM images")?;
+        let mut map = HashMap::new();
+        let rows = stmt.query_map([], |row| {
+            let path: String = row.get(0)?;
+            let size: i64 = row.get(1)?;
+            let mtime: i64 = row.get(2)?;
+            Ok((path, (size as u64, mtime)))
+        })?;
+        for r in rows {
+            let (k, v) = r?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    /// Stamp `last_seen_scan_id` on unchanged files in a single transaction.
+    pub fn batch_touch_seen(&mut self, paths: &[String], scan_id: i64) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt =
+                tx.prepare("UPDATE images SET last_seen_scan_id = ?1 WHERE path = ?2")?;
+            for path in paths {
+                stmt.execute(params![scan_id, path])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Batch upsert newly discovered or modified files with their EXIF, dimensions, and hashes.
+    pub fn batch_upsert_indexed(&mut self, rows: &[IndexedPhoto], scan_id: i64) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO images (
+                    path, root_path, dir_path, file_name, stem, extension, format_category,
+                    file_size, modified_time, last_seen_scan_id,
+                    partial_hash, file_hash,
+                    width, height, orientation,
+                    date_taken, year_taken, camera_make, camera_model, lens_model,
+                    iso, aperture, shutter_speed, focal_length_mm, gps_lat, gps_lon
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                    ?8, ?9, ?10,
+                    ?11, ?12,
+                    ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19, ?20,
+                    ?21, ?22, ?23, ?24, ?25, ?26
+                 )
+                 ON CONFLICT(path) DO UPDATE SET
+                    root_path = excluded.root_path,
+                    dir_path = excluded.dir_path,
+                    file_name = excluded.file_name,
+                    stem = excluded.stem,
+                    extension = excluded.extension,
+                    format_category = excluded.format_category,
+                    file_size = excluded.file_size,
+                    modified_time = excluded.modified_time,
+                    last_seen_scan_id = excluded.last_seen_scan_id,
+                    partial_hash = excluded.partial_hash,
+                    file_hash = excluded.file_hash,
+                    width = excluded.width,
+                    height = excluded.height,
+                    orientation = excluded.orientation,
+                    date_taken = excluded.date_taken,
+                    year_taken = excluded.year_taken,
+                    camera_make = excluded.camera_make,
+                    camera_model = excluded.camera_model,
+                    lens_model = excluded.lens_model,
+                    iso = excluded.iso,
+                    aperture = excluded.aperture,
+                    shutter_speed = excluded.shutter_speed,
+                    focal_length_mm = excluded.focal_length_mm,
+                    gps_lat = excluded.gps_lat,
+                    gps_lon = excluded.gps_lon",
+            )?;
+
+            for item in rows {
+                let partial_bytes = item.partial_hash.to_le_bytes();
+                let full_bytes = item.full_hash.map(|h| h.to_le_bytes());
+                let m = &item.metadata;
+
+                stmt.execute(params![
+                    item.entry.path.to_string_lossy().as_ref(),
+                    item.entry.root_path.to_string_lossy().as_ref(),
+                    &item.entry.dir_path,
+                    &item.entry.file_name,
+                    &item.entry.stem,
+                    &item.entry.extension,
+                    item.entry.format_category.as_str(),
+                    item.entry.size as i64,
+                    item.entry.modified_time,
+                    scan_id,
+                    partial_bytes.as_slice(),
+                    full_bytes.as_ref().map(|b| b.as_slice()),
+                    m.width.map(|v| v as i64),
+                    m.height.map(|v| v as i64),
+                    m.orientation.map(|v| v as i64),
+                    m.date_taken.as_deref(),
+                    m.year_taken,
+                    m.camera_make.as_deref(),
+                    m.camera_model.as_deref(),
+                    m.lens_model.as_deref(),
+                    m.iso.map(|v| v as i64),
+                    m.aperture,
+                    m.shutter_speed.as_deref(),
+                    m.focal_length_mm,
+                    m.gps_lat,
+                    m.gps_lon,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Delete rows under `roots` that were not seen in `scan_id` (zero filesystem `stat` calls).
+    pub fn prune_unseen_for_roots(&mut self, roots: &[String], scan_id: i64) -> Result<u64> {
+        let mut total_deleted = 0u64;
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "DELETE FROM images WHERE root_path = ?1 AND last_seen_scan_id != ?2",
+            )?;
+            for root in roots {
+                let deleted = stmt.execute(params![root, scan_id])?;
+                total_deleted += deleted as u64;
+            }
+        }
+        tx.commit()?;
+        Ok(total_deleted)
+    }
+
+    /// Return all files lacking a full `file_hash` whose `(file_size, partial_hash)`
+    /// collides with at least one other file in the entire database.
+    pub fn get_files_needing_full_hash(&self) -> Result<Vec<(String, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.path, i.file_size
+             FROM images i
+             INNER JOIN (
+                 SELECT file_size, partial_hash
+                 FROM images
+                 WHERE partial_hash IS NOT NULL
+                 GROUP BY file_size, partial_hash
+                 HAVING COUNT(*) > 1
+             ) c ON i.file_size = c.file_size AND i.partial_hash = c.partial_hash
+             WHERE i.file_hash IS NULL
+             ORDER BY i.dir_path, i.file_name",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+        })?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Persist full `xxHash3-128` digests in a single transaction.
+    pub fn batch_update_full_hashes(&mut self, updates: &[(String, u128)]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("UPDATE images SET file_hash = ?1 WHERE path = ?2")?;
+            for (path, hash) in updates {
+                let bytes = hash.to_le_bytes();
+                stmt.execute(params![bytes.as_slice(), path])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Query paginated exact byte-for-byte duplicate groups.
+    pub fn query_exact_duplicates(&self, filter: &ExactDupFilter) -> Result<ExactDupPage> {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.id, i.path, i.dir_path, i.file_name, i.stem, i.extension, i.format_category,
+                    i.file_size, i.modified_time, i.width, i.height, i.date_taken, i.year_taken,
+                    i.camera_make, i.camera_model, i.lens_model, i.iso, i.aperture,
+                    i.shutter_speed, i.focal_length_mm, i.gps_lat, i.gps_lon, i.file_hash
+             FROM images i
+             INNER JOIN (
+                 SELECT file_size, file_hash
+                 FROM images
+                 WHERE file_hash IS NOT NULL
+                 GROUP BY file_size, file_hash
+                 HAVING COUNT(*) > 1
+             ) d ON i.file_size = d.file_size AND i.file_hash = d.file_hash
+             ORDER BY i.file_size DESC, i.file_hash, i.path",
+        )?;
+
+        let mut all_groups: Vec<ExactDuplicateGroup> = Vec::new();
+        let mut current_key: Option<(u64, u128)> = None;
+        let mut current_files: Vec<PhotoRecord> = Vec::new();
+
+        let rows = stmt.query_map([], |row| {
+            let record = photo_record_from_row(row)?;
+            let hash_bytes: Vec<u8> = row.get(22)?;
+            Ok((record, hash_bytes))
+        })?;
+
+        for row in rows {
+            let (record, hash_bytes) = row?;
+            if hash_bytes.len() != 16 {
+                continue;
+            }
+            let hash = u128::from_le_bytes(hash_bytes.try_into().unwrap());
+            let key = (record.size, hash);
+
+            match current_key {
+                Some(k) if k == key => current_files.push(record),
+                Some((prev_size, prev_hash)) => {
+                    push_exact_group(&mut all_groups, prev_size, prev_hash, &mut current_files);
+                    current_files = vec![record];
+                    current_key = Some(key);
+                }
+                None => {
+                    current_files = vec![record];
+                    current_key = Some(key);
+                }
+            }
+        }
+        if let Some((prev_size, prev_hash)) = current_key {
+            push_exact_group(&mut all_groups, prev_size, prev_hash, &mut current_files);
+        }
+
+        // Apply optional filters
+        let path_needle = filter
+            .path_contains
+            .as_ref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+
+        all_groups.retain(|g| {
+            if let Some(min_size) = filter.min_size {
+                if g.size < min_size {
+                    return false;
+                }
+            }
+            if let Some(ref needle) = path_needle {
+                if !g
+                    .files
+                    .iter()
+                    .any(|f| f.path.to_lowercase().contains(needle))
+                {
+                    return false;
+                }
+            }
+            true
+        });
+
+        // Sort by wasted_bytes DESC, then first path ASC
+        all_groups.sort_by(|a, b| {
+            b.wasted_bytes
+                .cmp(&a.wasted_bytes)
+                .then_with(|| a.files[0].path.cmp(&b.files[0].path))
+        });
+
+        let total_groups = all_groups.len();
+        let total_duplicate_files: usize = all_groups.iter().map(|g| g.file_count).sum();
+        let total_wasted_bytes: u64 = all_groups.iter().map(|g| g.wasted_bytes).sum();
+
+        let offset = filter.offset.unwrap_or(0);
+        let limit = filter.limit.unwrap_or(100);
+        let groups = all_groups
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect();
+
+        Ok(ExactDupPage {
+            total_groups,
+            total_duplicate_files,
+            total_wasted_bytes,
+            groups,
+        })
+    }
+
+    /// Query **Format Duplicates**: files representing the same image in different
+    /// formats (e.g., `JPG + CR2`, `JPG + PSD`, `CR2 + PSD`).
+    ///
+    /// Combines two complementary signals without pixel decoding:
+    /// 1. Same directory + normalized filename stem (`same_folder_stem`)
+    /// 2. Same EXIF `date_taken` + `camera_model` across any directory (`exif_match`)
+    ///
+    /// Overlapping matches are merged into unified groups and tagged as `stem_and_exif`
+    /// when both signals agree.
+    pub fn query_format_duplicates(&self, filter: &FormatDupFilter) -> Result<FormatDupPage> {
+        // 1. Collect candidate records from same-folder+stem groups with >1 file
+        let mut by_id: HashMap<i64, PhotoRecord> = HashMap::new();
+        let mut stem_groups: Vec<Vec<i64>> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT i.id, i.path, i.dir_path, i.file_name, i.stem, i.extension, i.format_category,
+                        i.file_size, i.modified_time, i.width, i.height, i.date_taken, i.year_taken,
+                        i.camera_make, i.camera_model, i.lens_model, i.iso, i.aperture,
+                        i.shutter_speed, i.focal_length_mm, i.gps_lat, i.gps_lon
+                 FROM images i
+                 INNER JOIN (
+                     SELECT dir_path, stem
+                     FROM images
+                     WHERE stem != ''
+                     GROUP BY dir_path, stem
+                     HAVING COUNT(*) > 1
+                 ) s ON i.dir_path = s.dir_path AND i.stem = s.stem
+                 ORDER BY i.dir_path, i.stem, i.path",
+            )?;
+
+            let mut cur_key: Option<(String, String)> = None;
+            let mut cur_ids: Vec<i64> = Vec::new();
+
+            let rows = stmt.query_map([], photo_record_from_row)?;
+            for row in rows {
+                let rec = row?;
+                let id = rec.id;
+                let key = (rec.dir_path.clone(), rec.stem.clone());
+                by_id.entry(id).or_insert(rec);
+                match &cur_key {
+                    Some(k) if *k == key => cur_ids.push(id),
+                    _ => {
+                        if cur_ids.len() > 1 {
+                            stem_groups.push(std::mem::take(&mut cur_ids));
+                        }
+                        cur_ids = vec![id];
+                        cur_key = Some(key);
+                    }
+                }
+            }
+            if cur_ids.len() > 1 {
+                stem_groups.push(cur_ids);
+            }
+        }
+
+        // 2. Collect candidate records from EXIF (date_taken, camera_model) groups with >1 file
+        let mut exif_groups: Vec<Vec<i64>> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT i.id, i.path, i.dir_path, i.file_name, i.stem, i.extension, i.format_category,
+                        i.file_size, i.modified_time, i.width, i.height, i.date_taken, i.year_taken,
+                        i.camera_make, i.camera_model, i.lens_model, i.iso, i.aperture,
+                        i.shutter_speed, i.focal_length_mm, i.gps_lat, i.gps_lon
+                 FROM images i
+                 INNER JOIN (
+                     SELECT date_taken, camera_model
+                     FROM images
+                     WHERE date_taken IS NOT NULL AND date_taken != ''
+                       AND camera_model IS NOT NULL AND camera_model != ''
+                     GROUP BY date_taken, camera_model
+                     HAVING COUNT(*) > 1
+                 ) e ON i.date_taken = e.date_taken AND i.camera_model = e.camera_model
+                 ORDER BY i.date_taken, i.camera_model, i.path",
+            )?;
+
+            let mut cur_key: Option<(String, String)> = None;
+            let mut cur_ids: Vec<i64> = Vec::new();
+
+            let rows = stmt.query_map([], photo_record_from_row)?;
+            for row in rows {
+                let rec = row?;
+                let id = rec.id;
+                let key = (
+                    rec.date_taken.clone().unwrap_or_default(),
+                    rec.camera_model.clone().unwrap_or_default(),
+                );
+                by_id.entry(id).or_insert(rec);
+                match &cur_key {
+                    Some(k) if *k == key => cur_ids.push(id),
+                    _ => {
+                        if cur_ids.len() > 1 {
+                            exif_groups.push(std::mem::take(&mut cur_ids));
+                        }
+                        cur_ids = vec![id];
+                        cur_key = Some(key);
+                    }
+                }
+            }
+            if cur_ids.len() > 1 {
+                exif_groups.push(cur_ids);
+            }
+        }
+
+        // 3. Merge overlapping stem & EXIF groups via Union-Find
+        let mut parent: HashMap<i64, i64> = by_id.keys().map(|&id| (id, id)).collect();
+        let mut has_stem_edge: HashMap<i64, bool> = HashMap::new();
+        let mut has_exif_edge: HashMap<i64, bool> = HashMap::new();
+
+        for group in &stem_groups {
+            let first = group[0];
+            for &id in group {
+                uf_union(&mut parent, first, id);
+                has_stem_edge.insert(id, true);
+            }
+        }
+        for group in &exif_groups {
+            let first = group[0];
+            for &id in group {
+                uf_union(&mut parent, first, id);
+                has_exif_edge.insert(id, true);
+            }
+        }
+
+        let mut components: HashMap<i64, Vec<i64>> = HashMap::new();
+        for &id in by_id.keys() {
+            let root = uf_find(&mut parent, id);
+            components.entry(root).or_default().push(id);
+        }
+
+        // 4. Keep only components containing >= 2 DISTINCT canonical formats (e.g. JPG + CR2, JPG + PSD)
+        let mut all_groups: Vec<FormatDuplicateGroup> = Vec::new();
+        for (_, ids) in components {
+            if ids.len() < 2 {
+                continue;
+            }
+            let mut files: Vec<PhotoRecord> = ids
+                .iter()
+                .filter_map(|id| by_id.get(id).cloned())
+                .collect();
+
+            let formats_set: BTreeSet<String> = files
+                .iter()
+                .map(|f| f.format_label.clone())
+                .collect();
+
+            // Must span at least 2 different formats to be a Format Duplicate
+            if formats_set.len() < 2 {
+                continue;
+            }
+
+            files.sort_by(|a, b| a.format_label.cmp(&b.format_label).then_with(|| a.path.cmp(&b.path)));
+
+            let stem_matched = ids.iter().any(|id| has_stem_edge.contains_key(id));
+            let exif_matched = ids.iter().any(|id| has_exif_edge.contains_key(id));
+            let match_reason = match (stem_matched, exif_matched) {
+                (true, true) => "stem_and_exif",
+                (true, false) => "same_folder_stem",
+                (false, true) => "exif_match",
+                (false, false) => "same_folder_stem",
+            }
+            .to_string();
+
+            let formats: Vec<String> = formats_set.into_iter().collect();
+            let format_pair = formats.join(" + ");
+            let categories: Vec<String> = files
+                .iter()
+                .map(|f| f.format_category.as_str().to_string())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let total_size: u64 = files.iter().map(|f| f.size).sum();
+            let file_count = files.len();
+            let group_id = format!("fmt-{}", files[0].id);
+
+            all_groups.push(FormatDuplicateGroup {
+                group_id,
+                match_reason,
+                formats,
+                format_pair,
+                categories,
+                total_size,
+                file_count,
+                files,
+            });
+        }
+
+        // 5. Apply filters
+        let path_needle = filter
+            .path_contains
+            .as_ref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let fmt_needle = filter
+            .format_filter
+            .as_ref()
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty());
+        let reason_needle = filter
+            .match_reason
+            .as_ref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+
+        all_groups.retain(|g| {
+            if let Some(ref needle) = path_needle {
+                if !g
+                    .files
+                    .iter()
+                    .any(|f| f.path.to_lowercase().contains(needle))
+                {
+                    return false;
+                }
+            }
+            if let Some(ref needle) = fmt_needle {
+                let matches_pair = g.format_pair.to_uppercase().contains(needle);
+                let matches_cat = match needle.as_str() {
+                    "JPG+RAW" | "RAW" => {
+                        g.categories.iter().any(|c| c == "raw")
+                            && (needle == "RAW" || g.formats.iter().any(|f| f == "JPG"))
+                    }
+                    "JPG+PSD" | "PSD" => {
+                        g.categories.iter().any(|c| c == "project")
+                            && (needle == "PSD" || g.formats.iter().any(|f| f == "JPG"))
+                    }
+                    _ => false,
+                };
+                if !matches_pair && !matches_cat {
+                    return false;
+                }
+            }
+            if let Some(ref reason) = reason_needle {
+                if g.match_reason != *reason {
+                    return false;
+                }
+            }
+            true
+        });
+
+        all_groups.sort_by(|a, b| {
+            b.total_size
+                .cmp(&a.total_size)
+                .then_with(|| a.files[0].path.cmp(&b.files[0].path))
+        });
+
+        let total_groups = all_groups.len();
+        let total_files: usize = all_groups.iter().map(|g| g.file_count).sum();
+        let total_size: u64 = all_groups.iter().map(|g| g.total_size).sum();
+
+        let offset = filter.offset.unwrap_or(0);
+        let limit = filter.limit.unwrap_or(100);
+        let groups = all_groups.into_iter().skip(offset).take(limit).collect();
+
+        Ok(FormatDupPage {
+            total_groups,
+            total_files,
+            total_size,
+            groups,
+        })
+    }
+
+    /// Search, filter, and sort the full photo catalog.
+    pub fn query_photos(&self, filter: &CatalogFilter) -> Result<CatalogPage> {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(q) = filter.q.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            let pattern = format!("%{}%", q);
+            clauses.push("(path LIKE ? OR camera_model LIKE ? OR lens_model LIKE ?)".to_string());
+            bind_values.push(pattern.clone().into());
+            bind_values.push(pattern.clone().into());
+            bind_values.push(pattern.into());
+        }
+        if let Some(cat) = filter
+            .category
+            .as_ref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            clauses.push("format_category = ?".to_string());
+            bind_values.push(cat.into());
+        }
+        if let Some(ext) = filter
+            .extension
+            .as_ref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            clauses.push("extension = ?".to_string());
+            bind_values.push(ext.into());
+        }
+        if let Some(cam) = filter
+            .camera
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            clauses.push("camera_model LIKE ?".to_string());
+            bind_values.push(format!("%{}%", cam).into());
+        }
+        if let Some(year) = filter.year {
+            clauses.push("year_taken = ?".to_string());
+            bind_values.push((year as i64).into());
+        }
+        if let Some(min_size) = filter.min_size {
+            clauses.push("file_size >= ?".to_string());
+            bind_values.push((min_size as i64).into());
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+
+        let order_sql = match filter.sort.as_deref() {
+            Some("size_desc") => "ORDER BY file_size DESC, path ASC",
+            Some("size_asc") => "ORDER BY file_size ASC, path ASC",
+            Some("date_desc") => "ORDER BY date_taken DESC NULLS LAST, path ASC",
+            Some("date_asc") => "ORDER BY date_taken ASC NULLS LAST, path ASC",
+            _ => "ORDER BY path ASC",
+        };
+
+        let count_sql = format!("SELECT COUNT(*) FROM images {}", where_sql);
+        let total_matches: i64 = self.conn.query_row(
+            &count_sql,
+            rusqlite::params_from_iter(bind_values.iter()),
+            |row| row.get(0),
+        )?;
+
+        let limit = filter.limit.unwrap_or(100) as i64;
+        let offset = filter.offset.unwrap_or(0) as i64;
+
+        let select_sql = format!(
+            "SELECT id, path, dir_path, file_name, stem, extension, format_category,
+                    file_size, modified_time, width, height, date_taken, year_taken,
+                    camera_make, camera_model, lens_model, iso, aperture,
+                    shutter_speed, focal_length_mm, gps_lat, gps_lon
+             FROM images {} {} LIMIT ? OFFSET ?",
+            where_sql, order_sql
+        );
+
+        let mut query_vals = bind_values;
+        query_vals.push(limit.into());
+        query_vals.push(offset.into());
+
+        let mut stmt = self.conn.prepare(&select_sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(query_vals.iter()),
+            photo_record_from_row,
+        )?;
+        let mut photos = Vec::new();
+        for r in rows {
+            photos.push(r?);
+        }
+
+        Ok(CatalogPage {
+            total_matches: total_matches as usize,
+            photos,
+        })
+    }
+
+    /// Fetch full catalog statistics including breakdowns by category, extension, year, and camera.
+    pub fn get_stats(&self) -> Result<CatalogStats> {
+        let (total_files, total_bytes, files_with_exif, files_hashed): (i64, i64, i64, i64) =
+            self.conn.query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(file_size), 0),
+                        SUM(CASE WHEN date_taken IS NOT NULL OR camera_model IS NOT NULL THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN file_hash IS NOT NULL THEN 1 ELSE 0 END)
+                 FROM images",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                        row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                    ))
+                },
+            )?;
+
+        let (exact_groups, exact_files, exact_wasted): (i64, i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(cnt), 0),
+                    COALESCE(SUM(file_size * (cnt - 1)), 0)
+             FROM (
+                 SELECT file_size, COUNT(*) AS cnt
+                 FROM images
+                 WHERE file_hash IS NOT NULL
+                 GROUP BY file_size, file_hash
+                 HAVING COUNT(*) > 1
+             )",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+
+        let fmt_summary = self.query_format_duplicates(&FormatDupFilter {
+            limit: Some(0),
+            ..Default::default()
+        })?;
+
+        let by_category = self.query_buckets(
+            "SELECT format_category, COUNT(*), COALESCE(SUM(file_size), 0)
+             FROM images GROUP BY format_category ORDER BY COUNT(*) DESC",
+        )?;
+        let by_extension = self.query_buckets(
+            "SELECT UPPER(extension), COUNT(*), COALESCE(SUM(file_size), 0)
+             FROM images GROUP BY UPPER(extension) ORDER BY COUNT(*) DESC LIMIT 20",
+        )?;
+        let by_year = self.query_buckets(
+            "SELECT COALESCE(CAST(year_taken AS TEXT), 'Unknown'), COUNT(*), COALESCE(SUM(file_size), 0)
+             FROM images GROUP BY year_taken ORDER BY year_taken DESC NULLS LAST LIMIT 25",
+        )?;
+        let by_camera = self.query_buckets(
+            "SELECT COALESCE(camera_model, 'Unknown'), COUNT(*), COALESCE(SUM(file_size), 0)
+             FROM images GROUP BY camera_model ORDER BY COUNT(*) DESC LIMIT 20",
+        )?;
+
+        Ok(CatalogStats {
+            total_files: total_files as u64,
+            total_bytes: total_bytes as u64,
+            files_with_exif: files_with_exif as u64,
+            files_hashed: files_hashed as u64,
+            exact_duplicate_groups: exact_groups as u64,
+            exact_duplicate_files: exact_files as u64,
+            exact_wasted_bytes: exact_wasted as u64,
+            format_duplicate_groups: fmt_summary.total_groups as u64,
+            format_duplicate_files: fmt_summary.total_files as u64,
+            by_category,
+            by_extension,
+            by_year,
+            by_camera,
+        })
+    }
+
+    fn query_buckets(&self, sql: &str) -> Result<Vec<BucketCount>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok(BucketCount {
+                label: row.get(0)?,
+                count: row.get::<_, i64>(1)? as u64,
+                total_bytes: row.get::<_, i64>(2)? as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Clear all indexed images and scan history.
+    pub fn clear(&self) -> Result<()> {
+        self.conn.execute_batch("DELETE FROM images; DELETE FROM scans;")?;
+        Ok(())
+    }
+}
+
+fn push_exact_group(
+    out: &mut Vec<ExactDuplicateGroup>,
+    size: u64,
+    hash: u128,
+    files: &mut Vec<PhotoRecord>,
+) {
+    if files.len() > 1 {
+        let taken = std::mem::take(files);
+        let file_count = taken.len();
+        let wasted_bytes = size * (file_count as u64 - 1);
+        out.push(ExactDuplicateGroup {
+            hash: format!("{:032x}", hash),
+            size,
+            wasted_bytes,
+            file_count,
+            files: taken,
+        });
+    } else {
+        files.clear();
+    }
+}
+
+fn photo_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PhotoRecord> {
+    let ext: String = row.get(5)?;
+    let cat_str: String = row.get(6)?;
+    Ok(PhotoRecord {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        dir_path: row.get(2)?,
+        file_name: row.get(3)?,
+        stem: row.get(4)?,
+        format_label: canonical_format_label(&ext),
+        extension: ext,
+        format_category: FormatCategory::from_db_str(&cat_str),
+        size: row.get::<_, i64>(7)? as u64,
+        modified_time: row.get(8)?,
+        width: row.get::<_, Option<i64>>(9)?.map(|v| v as u32),
+        height: row.get::<_, Option<i64>>(10)?.map(|v| v as u32),
+        date_taken: row.get(11)?,
+        year_taken: row.get(12)?,
+        camera_make: row.get(13)?,
+        camera_model: row.get(14)?,
+        lens_model: row.get(15)?,
+        iso: row.get::<_, Option<i64>>(16)?.map(|v| v as u32),
+        aperture: row.get(17)?,
+        shutter_speed: row.get(18)?,
+        focal_length_mm: row.get(19)?,
+        gps_lat: row.get(20)?,
+        gps_lon: row.get(21)?,
+    })
+}
+
+fn uf_find(parent: &mut HashMap<i64, i64>, x: i64) -> i64 {
+    let p = parent[&x];
+    if p != x {
+        let root = uf_find(parent, p);
+        parent.insert(x, root);
+        root
+    } else {
+        x
+    }
+}
+
+fn uf_union(parent: &mut HashMap<i64, i64>, a: i64, b: i64) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra != rb {
+        parent.insert(rb, ra);
+    }
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}

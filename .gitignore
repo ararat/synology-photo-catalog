@@ -1,0 +1,30 @@
+# Rust build artifacts
+/target/
+**/target/
+
+# Packaged SPK binaries & staging output
+/dist/
+*.spk
+
+# SQLite databases & journals
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Exported personal photo lists
+exact-duplicates.*
+format-duplicates.*
+catalog.jsonl
+
+# OS & editor files
+.DS_Store
+**/.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*.swo
+.vscode/
+.idea/
+.claude/

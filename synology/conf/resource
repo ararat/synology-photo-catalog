@@ -1,0 +1,15 @@
+{
+  "data-share": {
+    "shares": [
+      {
+        "name": "{{wizard_share_name}}",
+        "permission": {
+          "ro": [
+            "PhotoCatalog"
+          ]
+        },
+        "once": false
+      }
+    ]
+  }
+}

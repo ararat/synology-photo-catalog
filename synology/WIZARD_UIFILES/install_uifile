@@ -1,0 +1,59 @@
+[
+  {
+    "step_title": "Photo Catalog (Read-Only) Setup",
+    "items": [
+      {
+        "type": "textfield",
+        "desc": "Enter the exact name of the Shared Folder containing your photos (for example: photo or Photos). DSM 7 will automatically grant the PhotoCatalog service account READ-ONLY access to this folder.",
+        "subitems": [
+          {
+            "key": "wizard_share_name",
+            "desc": "Shared Folder Name",
+            "defaultValue": "photo",
+            "validator": {
+              "allowBlank": false
+            }
+          },
+          {
+            "key": "wizard_volume",
+            "desc": "Volume Path",
+            "defaultValue": "/volume1",
+            "validator": {
+              "allowBlank": false
+            }
+          }
+        ]
+      },
+      {
+        "type": "textfield",
+        "desc": "Web UI & API port and disk I/O worker threads (2 recommended for DS418play):",
+        "subitems": [
+          {
+            "key": "wizard_port",
+            "desc": "HTTP Port",
+            "defaultValue": "8088",
+            "validator": {
+              "allowBlank": false,
+              "regex": {
+                "expr": "/^[0-9]{2,5}$/",
+                "errorText": "Enter a valid TCP port (e.g. 8088)"
+              }
+            }
+          },
+          {
+            "key": "wizard_io_threads",
+            "desc": "I/O Threads",
+            "defaultValue": "2",
+            "validator": {
+              "allowBlank": false,
+              "regex": {
+                "expr": "/^[1-8]$/",
+                "errorText": "Enter a number between 1 and 8"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  }
+]

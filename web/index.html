@@ -1,0 +1,1200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Photo Catalog — Read-Only Duplicate &amp; Format Analyzer</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --surface: #131c31;
+    --surface-raised: #1b2742;
+    --border: #263554;
+    --text: #f8fafc;
+    --text-soft: #cbd5e1;
+    --muted: #8b9bb4;
+    --accent: #38bdf8;
+    --accent-strong: #0284c7;
+    --green: #22c55e;
+    --green-bg: rgba(34, 197, 94, 0.14);
+    --amber: #f59e0b;
+    --amber-bg: rgba(245, 158, 11, 0.14);
+    --purple: #a78bfa;
+    --purple-bg: rgba(167, 139, 250, 0.16);
+    --red: #f87171;
+    --red-bg: rgba(248, 113, 113, 0.14);
+    --radius: 10px;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Header & Nav */
+  .topbar {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 16px 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .brand-title {
+    margin: 0;
+    font-size: 19px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .ro-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--green-bg);
+    color: var(--green);
+    border: 1px solid rgba(34, 197, 94, 0.35);
+    padding: 4px 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .ro-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--green);
+  }
+  .version-tag {
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .tabs {
+    display: flex;
+    gap: 4px;
+    background: var(--surface);
+    padding: 0 28px;
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+  }
+  .tab-btn {
+    background: transparent;
+    color: var(--muted);
+    border: none;
+    border-bottom: 2px solid transparent;
+    padding: 13px 18px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    white-space: nowrap;
+    transition: color 0.15s, border-color 0.15s;
+  }
+  .tab-btn:hover { color: var(--text); }
+  .tab-btn.active {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+  }
+  .tab-count {
+    background: var(--surface-raised);
+    color: var(--text-soft);
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .tab-btn.active .tab-count {
+    background: rgba(56, 189, 248, 0.18);
+    color: var(--accent);
+  }
+
+  main {
+    max-width: 1360px;
+    margin: 0 auto;
+    padding: 24px 28px 72px;
+  }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+
+  /* Cards & Panels */
+  .stat-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 16px;
+    margin-bottom: 22px;
+  }
+  .stat-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+  }
+  .stat-label {
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .stat-value {
+    font-size: 28px;
+    font-weight: 700;
+    margin-top: 6px;
+    letter-spacing: -0.02em;
+  }
+  .stat-sub {
+    color: var(--muted);
+    font-size: 13px;
+    margin-top: 4px;
+  }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 20px 22px;
+    margin-bottom: 20px;
+  }
+  .panel-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .panel h2 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+  }
+  .panel-desc {
+    color: var(--muted);
+    font-size: 13px;
+    margin: 4px 0 0;
+  }
+
+  /* Scan Hero */
+  .folder-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 10px 0 16px;
+  }
+  .folder-chip {
+    background: var(--surface-raised);
+    border: 1px solid var(--border);
+    color: var(--text-soft);
+    padding: 5px 12px;
+    border-radius: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px;
+  }
+  .scan-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .progress-card {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px 16px;
+    margin-top: 16px;
+  }
+  .progress-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 8px;
+    font-size: 14px;
+  }
+  .progress-track {
+    height: 8px;
+    background: var(--surface-raised);
+    border-radius: 999px;
+    overflow: hidden;
+    margin-bottom: 10px;
+  }
+  .progress-fill {
+    height: 100%;
+    background: linear-gradient(90deg, var(--accent-strong), var(--accent));
+    width: 0%;
+    transition: width 0.3s ease;
+  }
+  .progress-fill.indeterminate {
+    width: 35%;
+    animation: slide 1.4s infinite ease-in-out;
+  }
+  @keyframes slide {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(320%); }
+  }
+  .progress-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .progress-metrics strong { color: var(--text); }
+
+  details.advanced-scan {
+    margin-top: 14px;
+    border-top: 1px solid var(--border);
+    padding-top: 12px;
+  }
+  details.advanced-scan summary {
+    cursor: pointer;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 500;
+    user-select: none;
+  }
+  details.advanced-scan summary:hover { color: var(--text); }
+  .advanced-body {
+    margin-top: 10px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .field-help {
+    width: 100%;
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  /* Inputs & Buttons */
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    margin-bottom: 14px;
+  }
+  input[type="text"], input[type="number"], select {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 12px;
+    font-size: 13.5px;
+    outline: none;
+  }
+  input[type="text"]:focus, input[type="number"]:focus, select:focus {
+    border-color: var(--accent);
+  }
+  input[type="text"] { min-width: 240px; }
+
+  .btn {
+    background: var(--surface-raised);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 14px;
+    font-size: 13.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary {
+    background: var(--accent);
+    color: #082f49;
+    border-color: var(--accent);
+    font-weight: 600;
+  }
+  .btn-primary:hover { background: #7dd3fc; border-color: #7dd3fc; color: #082f49; }
+  .btn-danger {
+    background: var(--red-bg);
+    color: var(--red);
+    border-color: rgba(248, 113, 113, 0.4);
+  }
+  .btn-danger:hover { background: rgba(248, 113, 113, 0.24); color: #fecaca; border-color: var(--red); }
+
+  /* Export Bar */
+  .export-bar {
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    border-radius: 8px;
+    padding: 12px 16px;
+    margin-bottom: 16px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 13.5px;
+  }
+  .export-group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+
+  /* Badges */
+  .pill {
+    display: inline-block;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+  }
+  .pill-raster { background: rgba(56, 189, 248, 0.15); color: var(--accent); }
+  .pill-raw { background: var(--amber-bg); color: var(--amber); }
+  .pill-project { background: var(--purple-bg); color: var(--purple); }
+  .pill-high { background: var(--green-bg); color: var(--green); }
+  .pill-med { background: rgba(56, 189, 248, 0.14); color: var(--accent); }
+  .pill-exif { background: var(--amber-bg); color: var(--amber); }
+
+  /* Duplicate Groups */
+  .group-card {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 14px;
+    overflow: hidden;
+  }
+  .group-header {
+    background: var(--surface-raised);
+    padding: 11px 16px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 13.5px;
+  }
+  .file-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    border-top: 1px solid var(--border);
+    font-size: 13px;
+  }
+  .file-row:hover { background: rgba(56, 189, 248, 0.05); }
+  .file-row input[type="checkbox"] { width: 16px; height: 16px; cursor: pointer; accent-color: var(--accent); }
+  .file-path {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px;
+    word-break: break-all;
+    flex: 1;
+    color: var(--text);
+  }
+  .file-meta { color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+  .role-keep { color: var(--green); font-weight: 600; font-size: 12px; }
+  .role-extra { color: var(--amber); font-weight: 600; font-size: 12px; }
+
+  /* Tables */
+  .two-col {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: 16px;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+
+  .empty-state {
+    text-align: center;
+    padding: 36px 20px;
+    color: var(--muted);
+    font-size: 14px;
+    background: var(--bg);
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+  }
+  .pagination {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    margin-top: 16px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .alert-error {
+    background: var(--red-bg);
+    border: 1px solid rgba(248, 113, 113, 0.35);
+    color: #fecaca;
+    padding: 10px 14px;
+    border-radius: 8px;
+    margin-top: 12px;
+    font-size: 13px;
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <h1 class="brand-title">Synology Photo Catalog</h1>
+    <span class="ro-pill"><span class="ro-dot"></span>READ-ONLY — Never modifies or deletes files</span>
+  </div>
+  <div id="headerVersion" class="version-tag">Connecting…</div>
+</header>
+
+<nav class="tabs">
+  <button class="tab-btn active" data-tab="dashboard">Dashboard</button>
+  <button class="tab-btn" data-tab="exact">Exact Duplicates <span id="navExactCount" class="tab-count">0</span></button>
+  <button class="tab-btn" data-tab="format">Format Duplicates <span id="navFormatCount" class="tab-count">0</span></button>
+  <button class="tab-btn" data-tab="catalog">Photo Catalog</button>
+</nav>
+
+<main>
+  <!-- DASHBOARD -->
+  <section id="tab-dashboard" class="tab-panel active">
+    <div class="stat-grid" id="statCards"></div>
+
+    <div class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>Scan Your NAS Photo Library</h2>
+          <p class="panel-desc">Scans your configured NAS folders locally to index EXIF metadata and detect exact &amp; cross-format duplicates. Only new or changed files are re-read on subsequent scans.</p>
+        </div>
+      </div>
+
+      <div class="stat-label">Configured Scan Folders</div>
+      <div id="configuredRoots" class="folder-chips">
+        <span class="folder-chip">Loading…</span>
+      </div>
+
+      <div class="scan-actions">
+        <button class="btn btn-primary" id="btnStartScan">Scan Photos Now</button>
+        <button class="btn" id="btnBrowseNas">Browse NAS Folders…</button>
+        <button class="btn btn-danger" id="btnCancelScan" style="display:none;">Stop Scan</button>
+        <button class="btn" id="btnRefreshAll">Refresh</button>
+      </div>
+
+      <div id="folderBrowser" class="progress-card" style="display:none;">
+        <div class="progress-top">
+          <div>
+            <strong>Browse NAS Folders</strong>
+            <span id="browseCurrentPath" class="mono" style="margin-left:10px; color:var(--accent);">/</span>
+            <span id="browseCount" class="file-meta" style="margin-left:10px;"></span>
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <input type="text" id="browseFilterInput" placeholder="Filter folders…" style="min-width:160px; padding:4px 8px; font-size:12.5px;">
+            <button class="btn" id="btnBrowseUp" style="padding:4px 10px;">↑ Up</button>
+            <button class="btn btn-primary" id="btnBrowseScanHere" style="padding:4px 10px;">Scan Current Folder</button>
+            <button class="btn" id="btnBrowseClose" style="padding:4px 10px;">Close</button>
+          </div>
+        </div>
+        <div id="browseError" class="alert-error" style="display:none;"></div>
+        <div id="browseList" style="max-height:520px; overflow-y:scroll; margin-top:8px; border:1px solid var(--border); border-radius:6px;"></div>
+      </div>
+
+      <div class="progress-card" id="scanStatusBox">
+        <div class="progress-top">
+          <strong id="scanPhaseLabel">Ready to scan</strong>
+          <span id="scanSubLabel" class="file-meta">Idle</span>
+        </div>
+        <div class="progress-track">
+          <div id="scanProgressBar" class="progress-fill"></div>
+        </div>
+        <div class="progress-metrics" id="scanMetrics"></div>
+        <div id="scanErrorBox" class="alert-error" style="display:none;"></div>
+      </div>
+
+      <details class="advanced-scan">
+        <summary>Advanced: scan a different folder instead</summary>
+        <div class="advanced-body">
+          <label for="scanRootsInput" style="font-size:13px; color:var(--text-soft);">Folder path(s):</label>
+          <input type="text" id="scanRootsInput" placeholder="e.g. /volume1/photo/2024, /volume1/archive" style="flex:1; min-width:280px;">
+          <button class="btn" id="btnStartCustomScan">Scan Custom Folder</button>
+          <div class="field-help">Leave empty to use your configured NAS folders above. Separate multiple paths with commas.</div>
+        </div>
+      </details>
+    </div>
+
+    <div class="two-col">
+      <div class="panel">
+        <h2>By Format Category</h2>
+        <table id="tblCategory"><thead><tr><th>Category</th><th>Files</th><th>Size</th></tr></thead><tbody></tbody></table>
+      </div>
+      <div class="panel">
+        <h2>Top File Extensions</h2>
+        <table id="tblExtension"><thead><tr><th>Extension</th><th>Files</th><th>Size</th></tr></thead><tbody></tbody></table>
+      </div>
+      <div class="panel">
+        <h2>By Year Taken (EXIF)</h2>
+        <table id="tblYear"><thead><tr><th>Year</th><th>Files</th><th>Size</th></tr></thead><tbody></tbody></table>
+      </div>
+      <div class="panel">
+        <h2>Top Cameras (EXIF)</h2>
+        <table id="tblCamera"><thead><tr><th>Camera Model</th><th>Files</th><th>Size</th></tr></thead><tbody></tbody></table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Recent Scans</h2>
+      <table id="tblHistory">
+        <thead><tr><th>#</th><th>Status</th><th>Files Found</th><th>New / Updated</th><th>Full-Hashed</th><th>Stale DB Rows</th><th>Folders</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- EXACT DUPLICATES -->
+  <section id="tab-exact" class="tab-panel">
+    <div class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>Exact Duplicates</h2>
+          <p class="panel-desc">Byte-for-byte identical files confirmed by size and xxHash3-128. Select files or export all extra copies as a cleanup list for your local comparison app.</p>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <input type="text" id="exactPathFilter" placeholder="Filter by folder or filename…">
+        <input type="number" id="exactMinSize" placeholder="Min size (KB)" style="width:140px;">
+        <button class="btn btn-primary" id="btnExactSearch">Apply Filter</button>
+        <button class="btn" id="btnExactSelectExtras">Select Extra Copies on Page</button>
+        <button class="btn" id="btnExactClearSel">Clear Selection</button>
+      </div>
+
+      <div class="export-bar">
+        <div><strong><span id="exactSelCount">0</span></strong> files selected</div>
+        <div class="export-group">
+          <button class="btn btn-primary" onclick="downloadAllExact('csv', false)">Export All (.csv)</button>
+          <button class="btn btn-primary" onclick="downloadAllExact('txt', false)">Export All (.txt)</button>
+          <button class="btn btn-primary" onclick="downloadAllExact('json', false)">Export All (.json)</button>
+          <span style="color:var(--border)">|</span>
+          <button class="btn" onclick="downloadAllExact('txt', true)">Extras Only (.txt)</button>
+          <button class="btn" onclick="downloadAllExact('csv', true)">Extras Only (.csv)</button>
+          <span style="color:var(--border)">|</span>
+          <button class="btn" onclick="exportSelected('exact','txt')">Selected (.txt)</button>
+          <button class="btn" onclick="exportSelected('exact','csv')">Selected (.csv)</button>
+          <button class="btn" onclick="exportSelected('exact','json')">Selected (.json)</button>
+        </div>
+      </div>
+
+      <div id="exactSummary" class="file-meta" style="margin-bottom:12px;"></div>
+      <div id="exactList"></div>
+      <div class="pagination">
+        <button class="btn" id="exactPrev">Previous</button>
+        <span id="exactPageInfo"></span>
+        <button class="btn" id="exactNext">Next</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- FORMAT DUPLICATES -->
+  <section id="tab-format" class="tab-panel">
+    <div class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>Format Duplicates (JPG + RAW, JPG + PSD, etc.)</h2>
+          <p class="panel-desc">Different file formats of the same photo (e.g., camera RAW + exported JPG, or Photoshop PSD + JPG). Grouped separately from exact duplicates so you can export only the formats you want to review or clean up.</p>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <input type="text" id="fmtPathFilter" placeholder="Filter by folder or filename…">
+        <select id="fmtTypeFilter">
+          <option value="">All Format Pairs</option>
+          <option value="JPG+RAW">JPG + RAW</option>
+          <option value="JPG+PSD">JPG + PSD</option>
+          <option value="RAW">Any group with RAW</option>
+          <option value="PSD">Any group with PSD</option>
+        </select>
+        <select id="fmtReasonFilter">
+          <option value="">All Match Types</option>
+          <option value="stem_and_exif">Filename + EXIF Match (Highest)</option>
+          <option value="same_folder_stem">Same Folder &amp; Filename</option>
+          <option value="exif_match">Same EXIF Date &amp; Camera</option>
+        </select>
+        <button class="btn btn-primary" id="btnFmtSearch">Apply Filter</button>
+        <button class="btn" id="btnFmtSelectJpg">Select JPGs on Page</button>
+        <button class="btn" id="btnFmtClearSel">Clear Selection</button>
+      </div>
+
+      <div class="export-bar">
+        <div><strong><span id="fmtSelCount">0</span></strong> files selected</div>
+        <div class="export-group">
+          <button class="btn btn-primary" onclick="downloadAllFormat('csv', '')">Export All (.csv)</button>
+          <button class="btn btn-primary" onclick="downloadAllFormat('txt', '')">Export All (.txt)</button>
+          <button class="btn btn-primary" onclick="downloadAllFormat('json', '')">Export All (.json)</button>
+          <span style="color:var(--border)">|</span>
+          <button class="btn" onclick="downloadAllFormat('txt', 'JPG')">All JPGs Only (.txt)</button>
+          <span style="color:var(--border)">|</span>
+          <button class="btn" onclick="exportSelected('format','txt')">Selected (.txt)</button>
+          <button class="btn" onclick="exportSelected('format','csv')">Selected (.csv)</button>
+          <button class="btn" onclick="exportSelected('format','json')">Selected (.json)</button>
+        </div>
+      </div>
+
+      <div id="fmtSummary" class="file-meta" style="margin-bottom:12px;"></div>
+      <div id="fmtList"></div>
+      <div class="pagination">
+        <button class="btn" id="fmtPrev">Previous</button>
+        <span id="fmtPageInfo"></span>
+        <button class="btn" id="fmtNext">Next</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- CATALOG -->
+  <section id="tab-catalog" class="tab-panel">
+    <div class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>Photo Catalog</h2>
+          <p class="panel-desc">Search, filter, and sort all indexed images, RAW files, and Photoshop projects by EXIF metadata, dimensions, and file size.</p>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <input type="text" id="catQuery" placeholder="Search path, camera, or lens…">
+        <select id="catCategory">
+          <option value="">All Categories</option>
+          <option value="raster">Raster (JPG, PNG, HEIC…)</option>
+          <option value="raw">RAW (CR2, NEF, ARW, DNG…)</option>
+          <option value="project">Project (PSD, PSB)</option>
+        </select>
+        <input type="text" id="catExt" placeholder="Ext (psd, cr2…)" style="width:130px; min-width:110px;">
+        <input type="number" id="catYear" placeholder="Year" style="width:105px;">
+        <select id="catSort">
+          <option value="path">Sort: Path (A–Z)</option>
+          <option value="size_desc">Sort: Largest First</option>
+          <option value="date_desc">Sort: Newest Taken</option>
+          <option value="date_asc">Sort: Oldest Taken</option>
+        </select>
+        <button class="btn btn-primary" id="btnCatSearch">Search</button>
+      </div>
+
+      <div id="catSummary" class="file-meta" style="margin-bottom:12px;"></div>
+      <table>
+        <thead>
+          <tr><th>Format</th><th>Size</th><th>Dimensions</th><th>Date Taken</th><th>Camera</th><th>File Path</th></tr>
+        </thead>
+        <tbody id="catBody"></tbody>
+      </table>
+      <div class="pagination">
+        <button class="btn" id="catPrev">Previous</button>
+        <span id="catPageInfo"></span>
+        <button class="btn" id="catNext">Next</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+const PAGE_SIZE = 50;
+const state = {
+  exactOffset: 0, exactTotal: 0, exactGroups: [], exactSelected: new Set(),
+  fmtOffset: 0, fmtTotal: 0, fmtGroups: [], fmtSelected: new Set(),
+  catOffset: 0, catTotal: 0,
+  wasRunning: false,
+};
+
+function fmtBytes(b) {
+  if (!b) return '0 B';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0, v = b;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return v.toFixed(i === 0 ? 0 : 2) + ' ' + u[i];
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function pillClass(cat) {
+  if (cat === 'raw') return 'pill pill-raw';
+  if (cat === 'project') return 'pill pill-project';
+  return 'pill pill-raster';
+}
+
+function friendlyPhase(phase) {
+  const map = {
+    idle: 'Ready to scan',
+    starting: 'Starting scan…',
+    loading_cache: 'Loading previous scan index…',
+    scanning_and_indexing: 'Scanning folders & reading EXIF metadata…',
+    pruning: 'Cleaning stale entries from catalog database…',
+    full_hashing: 'Verifying exact duplicate candidates…',
+    completed: 'Last scan completed',
+    cancelled: 'Scan stopped by user',
+    failed: 'Scan failed',
+  };
+  return map[phase] || phase;
+}
+
+function reasonBadge(reason) {
+  if (reason === 'stem_and_exif') return '<span class="pill pill-high">Filename + EXIF Match</span>';
+  if (reason === 'exif_match') return '<span class="pill pill-exif">Same EXIF Date &amp; Camera</span>';
+  return '<span class="pill pill-med">Same Folder &amp; Filename</span>';
+}
+
+// Tabs
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+    if (btn.dataset.tab === 'exact') loadExact();
+    if (btn.dataset.tab === 'format') loadFormat();
+    if (btn.dataset.tab === 'catalog') loadCatalog();
+  });
+});
+
+async function loadHealth() {
+  const res = await fetch('/api/health');
+  const data = await res.json();
+  document.getElementById('headerVersion').textContent = `v${data.version}`;
+  const roots = data.default_roots || [];
+  document.getElementById('configuredRoots').innerHTML = roots.length
+    ? roots.map(r => `<span class="folder-chip">${esc(r)}</span>`).join('')
+    : '<span class="file-meta">No default folders configured — expand "Advanced" below to enter a folder path.</span>';
+}
+
+async function loadStats() {
+  const res = await fetch('/api/stats');
+  const s = await res.json();
+  document.getElementById('navExactCount').textContent = s.exact_duplicate_groups.toLocaleString();
+  document.getElementById('navFormatCount').textContent = s.format_duplicate_groups.toLocaleString();
+
+  document.getElementById('statCards').innerHTML = `
+    <div class="stat-card">
+      <div class="stat-label">Indexed Photos &amp; Projects</div>
+      <div class="stat-value">${s.total_files.toLocaleString()}</div>
+      <div class="stat-sub">${fmtBytes(s.total_bytes)} across library</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Exact Duplicate Groups</div>
+      <div class="stat-value" style="color:var(--amber)">${s.exact_duplicate_groups.toLocaleString()}</div>
+      <div class="stat-sub">${s.exact_duplicate_files.toLocaleString()} files · ${fmtBytes(s.exact_wasted_bytes)} recoverable</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Format Duplicate Groups</div>
+      <div class="stat-value" style="color:var(--purple)">${s.format_duplicate_groups.toLocaleString()}</div>
+      <div class="stat-sub">${s.format_duplicate_files.toLocaleString()} files (JPG+RAW / JPG+PSD)</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">EXIF Metadata Found</div>
+      <div class="stat-value">${s.files_with_exif.toLocaleString()}</div>
+      <div class="stat-sub">${s.total_files ? Math.round(s.files_with_exif * 100 / s.total_files) : 0}% of indexed files</div>
+    </div>
+  `;
+
+  fillBucketTable('tblCategory', s.by_category);
+  fillBucketTable('tblExtension', s.by_extension);
+  fillBucketTable('tblYear', s.by_year);
+  fillBucketTable('tblCamera', s.by_camera);
+}
+
+function fillBucketTable(id, rows) {
+  const tbody = document.querySelector(`#${id} tbody`);
+  tbody.innerHTML = (rows || []).map(r =>
+    `<tr><td>${esc(r.label)}</td><td>${r.count.toLocaleString()}</td><td>${fmtBytes(r.total_bytes)}</td></tr>`
+  ).join('') || '<tr><td colspan="3" class="file-meta">Run a scan to populate</td></tr>';
+}
+
+async function loadScanStatus() {
+  const res = await fetch('/api/scans/current');
+  const st = await res.json();
+
+  document.getElementById('scanPhaseLabel').textContent = friendlyPhase(st.phase);
+  document.getElementById('scanSubLabel').textContent = st.running ? 'Scanning in background…' : (st.scan_id ? `Scan #${st.scan_id}` : 'No scan run yet');
+
+  const btnStart = document.getElementById('btnStartScan');
+  const btnCancel = document.getElementById('btnCancelScan');
+  btnStart.disabled = st.running;
+  btnCancel.style.display = st.running ? 'inline-block' : 'none';
+
+  const bar = document.getElementById('scanProgressBar');
+  if (st.running) {
+    if (st.phase === 'full_hashing' && st.files_full_hash_total > 0) {
+      bar.classList.remove('indeterminate');
+      bar.style.width = Math.min(100, Math.round(st.files_full_hashed * 100 / st.files_full_hash_total)) + '%';
+    } else {
+      bar.classList.add('indeterminate');
+    }
+  } else {
+    bar.classList.remove('indeterminate');
+    bar.style.width = st.phase === 'completed' ? '100%' : '0%';
+  }
+
+  document.getElementById('scanMetrics').innerHTML = `
+    <span>Found: <strong>${st.files_discovered.toLocaleString()}</strong></span>
+    <span>Unchanged (Skipped): <strong>${st.files_cached.toLocaleString()}</strong></span>
+    <span>New / Updated: <strong>${st.files_indexed.toLocaleString()}</strong></span>
+    <span>Full-Hashed: <strong>${st.files_full_hashed.toLocaleString()} / ${st.files_full_hash_total.toLocaleString()}</strong></span>
+    <span title="SQLite catalog rows for files that no longer exist on disk (e.g. moved or deleted outside this app). This app never deletes files.">Stale DB Rows Cleaned: <strong>${st.stale_pruned.toLocaleString()}</strong></span>
+    ${st.errors ? `<span style="color:var(--red)">Read Errors: <strong>${st.errors.toLocaleString()}</strong></span>` : ''}
+  `;
+
+  const errBox = document.getElementById('scanErrorBox');
+  if (st.last_error) {
+    errBox.textContent = st.last_error;
+    errBox.style.display = 'block';
+  } else {
+    errBox.style.display = 'none';
+  }
+
+  // Refresh stats & history right when a scan finishes
+  if (state.wasRunning && !st.running) {
+    await Promise.all([loadStats(), loadHistory()]);
+  }
+  state.wasRunning = st.running;
+  return st.running;
+}
+
+async function loadHistory() {
+  const res = await fetch('/api/scans/history?limit=8');
+  const rows = await res.json();
+  document.querySelector('#tblHistory tbody').innerHTML = rows.map(r => `
+    <tr>
+      <td>#${r.id}</td>
+      <td>${esc(r.status)}</td>
+      <td>${r.files_scanned.toLocaleString()}</td>
+      <td>${r.files_new_or_changed.toLocaleString()}</td>
+      <td>${r.files_full_hashed.toLocaleString()}</td>
+      <td>${r.stale_pruned.toLocaleString()}</td>
+      <td class="mono">${esc((r.roots || []).join(', '))}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="7" class="file-meta">No scans yet</td></tr>';
+}
+
+async function triggerScan(customRoots) {
+  const payload = customRoots && customRoots.length ? { roots: customRoots } : {};
+  const res = await fetch('/api/scans', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) alert(data.error || 'Could not start scan');
+  await loadScanStatus();
+}
+
+document.getElementById('btnStartScan').addEventListener('click', () => triggerScan(null));
+document.getElementById('btnStartCustomScan').addEventListener('click', () => {
+  const raw = document.getElementById('scanRootsInput').value.trim();
+  const list = raw.split(',').map(s => s.trim()).filter(Boolean);
+  if (!list.length) { alert('Enter at least one folder path first.'); return; }
+  triggerScan(list);
+});
+document.getElementById('btnCancelScan').addEventListener('click', async () => {
+  await fetch('/api/scans/cancel', { method: 'POST' });
+  await loadScanStatus();
+});
+document.getElementById('btnRefreshAll').addEventListener('click', async () => {
+  await Promise.all([loadStats(), loadScanStatus(), loadHistory()]);
+});
+
+// Read-Only NAS Folder Browser
+let browseState = { currentPath: '/', parentPath: null, entries: [] };
+
+function renderBrowseList() {
+  const needle = (document.getElementById('browseFilterInput').value || '').trim().toLowerCase();
+  const filtered = needle
+    ? browseState.entries.filter(e => e.name.toLowerCase().includes(needle))
+    : browseState.entries;
+
+  document.getElementById('browseCount').textContent =
+    needle
+      ? `${filtered.length} of ${browseState.entries.length} folders`
+      : `${browseState.entries.length} folders`;
+
+  const listEl = document.getElementById('browseList');
+  if (!filtered.length) {
+    listEl.innerHTML = '<div class="file-meta" style="padding:12px;">No folders found.</div>';
+    return;
+  }
+
+  listEl.innerHTML = filtered.map(e => `
+    <div class="file-row" style="padding:7px 10px;">
+      <span style="flex:1; cursor:pointer; color:var(--text);" onclick="openBrowseFolder('${encodeURIComponent(e.path)}')">
+        📁 <span class="mono">${esc(e.name)}</span>
+      </span>
+      <span class="pill ${e.readable ? 'pill-high' : 'pill-exif'}">${e.readable ? 'Readable' : 'No Read Permission'}</span>
+      <button class="btn" style="padding:4px 10px; font-size:12px;" ${e.readable ? '' : 'disabled'} onclick="scanPickedFolder('${encodeURIComponent(e.path)}')">Scan This Folder</button>
+    </div>
+  `).join('');
+}
+
+async function loadBrowse(path) {
+  const url = path ? '/api/browse?path=' + encodeURIComponent(path) : '/api/browse';
+  const res = await fetch(url);
+  const data = await res.json();
+  browseState.currentPath = data.current_path;
+  browseState.parentPath = data.parent_path;
+  browseState.entries = data.entries || [];
+  document.getElementById('browseFilterInput').value = '';
+
+  document.getElementById('browseCurrentPath').textContent = data.current_path;
+  document.getElementById('btnBrowseUp').disabled = !data.parent_path;
+  document.getElementById('btnBrowseScanHere').disabled = data.current_path === '/';
+
+  const errEl = document.getElementById('browseError');
+  if (data.error) {
+    errEl.textContent = data.error;
+    errEl.style.display = 'block';
+  } else {
+    errEl.style.display = 'none';
+  }
+
+  renderBrowseList();
+}
+
+document.getElementById('browseFilterInput').addEventListener('input', renderBrowseList);
+
+window.openBrowseFolder = function(encodedPath) {
+  loadBrowse(decodeURIComponent(encodedPath));
+};
+
+window.scanPickedFolder = function(encodedPath) {
+  const path = decodeURIComponent(encodedPath);
+  document.getElementById('folderBrowser').style.display = 'none';
+  triggerScan([path]);
+};
+
+document.getElementById('btnBrowseNas').addEventListener('click', () => {
+  const el = document.getElementById('folderBrowser');
+  el.style.display = 'block';
+  loadBrowse('');
+});
+document.getElementById('btnBrowseClose').addEventListener('click', () => {
+  document.getElementById('folderBrowser').style.display = 'none';
+});
+document.getElementById('btnBrowseUp').addEventListener('click', () => {
+  if (browseState.parentPath) loadBrowse(browseState.parentPath);
+});
+document.getElementById('btnBrowseScanHere').addEventListener('click', () => {
+  if (browseState.currentPath && browseState.currentPath !== '/') {
+    document.getElementById('folderBrowser').style.display = 'none';
+    triggerScan([browseState.currentPath]);
+  }
+});
+
+// Exact Duplicates
+async function loadExact() {
+  const p = new URLSearchParams({ limit: PAGE_SIZE, offset: state.exactOffset });
+  const pathF = document.getElementById('exactPathFilter').value.trim();
+  const minKb = document.getElementById('exactMinSize').value.trim();
+  if (pathF) p.set('path_contains', pathF);
+  if (minKb) p.set('min_size', String(Number(minKb) * 1024));
+
+  const res = await fetch('/api/duplicates/exact?' + p.toString());
+  const data = await res.json();
+  state.exactTotal = data.total_groups;
+  state.exactGroups = data.groups;
+
+  document.getElementById('exactSummary').textContent =
+    `${data.total_groups.toLocaleString()} duplicate groups · ${data.total_duplicate_files.toLocaleString()} files · ${fmtBytes(data.total_wasted_bytes)} recoverable`;
+  document.getElementById('exactPageInfo').textContent =
+    `Showing ${data.groups.length ? state.exactOffset + 1 : 0}–${state.exactOffset + data.groups.length} of ${data.total_groups}`;
+
+  const container = document.getElementById('exactList');
+  if (!data.groups.length) {
+    container.innerHTML = '<div class="empty-state">No exact duplicates found. Run a scan from the Dashboard or adjust your filters.</div>';
+    return;
+  }
+  container.innerHTML = data.groups.map((g, idx) => `
+    <div class="group-card">
+      <div class="group-header">
+        <div><strong>Group #${state.exactOffset + idx + 1}</strong> · ${g.file_count} identical files · ${fmtBytes(g.size)} each · <span style="color:var(--amber)">${fmtBytes(g.wasted_bytes)} recoverable</span></div>
+        <div class="mono" style="color:var(--muted)">hash: ${g.hash.slice(0, 14)}…</div>
+      </div>
+      ${g.files.map((f, fi) => `
+        <div class="file-row">
+          <input type="checkbox" ${state.exactSelected.has(f.path) ? 'checked' : ''} onchange="toggleSel('exact', '${encodeURIComponent(f.path)}', this.checked)">
+          <span class="${pillClass(f.format_category)}">${esc(f.format_label)}</span>
+          <span class="file-path">${esc(f.path)}</span>
+          <span class="${fi === 0 ? 'role-keep' : 'role-extra'}">${fi === 0 ? 'Keep 1st' : 'Extra copy'}</span>
+          <span class="file-meta">${esc(f.date_taken || '')} ${esc(f.camera_model || '')}</span>
+        </div>
+      `).join('')}
+    </div>
+  `).join('');
+}
+
+// Format Duplicates
+async function loadFormat() {
+  const p = new URLSearchParams({ limit: PAGE_SIZE, offset: state.fmtOffset });
+  const pathF = document.getElementById('fmtPathFilter').value.trim();
+  const typeF = document.getElementById('fmtTypeFilter').value;
+  const reasonF = document.getElementById('fmtReasonFilter').value;
+  if (pathF) p.set('path_contains', pathF);
+  if (typeF) p.set('format_filter', typeF);
+  if (reasonF) p.set('match_reason', reasonF);
+
+  const res = await fetch('/api/duplicates/format?' + p.toString());
+  const data = await res.json();
+  state.fmtTotal = data.total_groups;
+  state.fmtGroups = data.groups;
+
+  document.getElementById('fmtSummary').textContent =
+    `${data.total_groups.toLocaleString()} cross-format groups · ${data.total_files.toLocaleString()} files · ${fmtBytes(data.total_size)} combined size`;
+  document.getElementById('fmtPageInfo').textContent =
+    `Showing ${data.groups.length ? state.fmtOffset + 1 : 0}–${state.fmtOffset + data.groups.length} of ${data.total_groups}`;
+
+  const container = document.getElementById('fmtList');
+  if (!data.groups.length) {
+    container.innerHTML = '<div class="empty-state">No cross-format duplicates (JPG+RAW / JPG+PSD) found matching your filters.</div>';
+    return;
+  }
+  container.innerHTML = data.groups.map((g, idx) => `
+    <div class="group-card">
+      <div class="group-header">
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <strong>#${state.fmtOffset + idx + 1}</strong>
+          <span class="pill pill-project">${esc(g.format_pair)}</span>
+          ${reasonBadge(g.match_reason)}
+        </div>
+        <div class="file-meta">${g.file_count} files · ${fmtBytes(g.total_size)} total</div>
+      </div>
+      ${g.files.map(f => `
+        <div class="file-row">
+          <input type="checkbox" ${state.fmtSelected.has(f.path) ? 'checked' : ''} onchange="toggleSel('format', '${encodeURIComponent(f.path)}', this.checked)">
+          <span class="${pillClass(f.format_category)}">${esc(f.format_label)}</span>
+          <span class="file-path">${esc(f.path)}</span>
+          <span class="file-meta">${fmtBytes(f.size)}${f.width && f.height ? ` · ${f.width}×${f.height}` : ''}${f.date_taken ? ` · ${esc(f.date_taken)}` : ''}${f.camera_model ? ` · ${esc(f.camera_model)}` : ''}</span>
+        </div>
+      `).join('')}
+    </div>
+  `).join('');
+}
+
+// Selection & Exports
+window.toggleSel = function(kind, encodedPath, checked) {
+  const path = decodeURIComponent(encodedPath);
+  const set = kind === 'exact' ? state.exactSelected : state.fmtSelected;
+  if (checked) set.add(path); else set.delete(path);
+  document.getElementById(kind === 'exact' ? 'exactSelCount' : 'fmtSelCount').textContent = set.size.toLocaleString();
+};
+
+document.getElementById('btnExactSelectExtras').addEventListener('click', () => {
+  state.exactGroups.forEach(g => g.files.slice(1).forEach(f => state.exactSelected.add(f.path)));
+  document.getElementById('exactSelCount').textContent = state.exactSelected.size.toLocaleString();
+  loadExact();
+});
+document.getElementById('btnExactClearSel').addEventListener('click', () => {
+  state.exactSelected.clear();
+  document.getElementById('exactSelCount').textContent = '0';
+  loadExact();
+});
+document.getElementById('btnFmtSelectJpg').addEventListener('click', () => {
+  state.fmtGroups.forEach(g => g.files.filter(f => f.format_label === 'JPG').forEach(f => state.fmtSelected.add(f.path)));
+  document.getElementById('fmtSelCount').textContent = state.fmtSelected.size.toLocaleString();
+  loadFormat();
+});
+document.getElementById('btnFmtClearSel').addEventListener('click', () => {
+  state.fmtSelected.clear();
+  document.getElementById('fmtSelCount').textContent = '0';
+  loadFormat();
+});
+
+window.exportSelected = async function(kind, format) {
+  const paths = Array.from(kind === 'exact' ? state.exactSelected : state.fmtSelected);
+  if (!paths.length) { alert('Select at least one file first.'); return; }
+  const res = await fetch('/api/export/custom', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ format, paths }),
+  });
+  const blob = await res.blob();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${kind}-cleanup-list.${format}`;
+  a.click();
+};
+
+window.downloadAllExact = function(format, extrasOnly) {
+  const p = new URLSearchParams({ format, extras_only: extrasOnly ? 'true' : 'false' });
+  const pathF = document.getElementById('exactPathFilter').value.trim();
+  const minKb = document.getElementById('exactMinSize').value.trim();
+  if (pathF) p.set('path_contains', pathF);
+  if (minKb) p.set('min_size', String(Number(minKb) * 1024));
+  window.location.href = '/api/export/exact?' + p.toString();
+};
+
+window.downloadAllFormat = function(format, onlyFormat) {
+  const p = new URLSearchParams({ format });
+  const pathF = document.getElementById('fmtPathFilter').value.trim();
+  const typeF = document.getElementById('fmtTypeFilter').value;
+  const reasonF = document.getElementById('fmtReasonFilter').value;
+  if (pathF) p.set('path_contains', pathF);
+  if (typeF) p.set('format_filter', typeF);
+  if (reasonF) p.set('match_reason', reasonF);
+  if (onlyFormat) p.set('only_format', onlyFormat);
+  window.location.href = '/api/export/format?' + p.toString();
+};
+
+// Catalog
+async function loadCatalog() {
+  const p = new URLSearchParams({ limit: PAGE_SIZE, offset: state.catOffset, sort: document.getElementById('catSort').value });
+  const q = document.getElementById('catQuery').value.trim();
+  const cat = document.getElementById('catCategory').value;
+  const ext = document.getElementById('catExt').value.trim();
+  const year = document.getElementById('catYear').value.trim();
+  if (q) p.set('q', q);
+  if (cat) p.set('category', cat);
+  if (ext) p.set('extension', ext);
+  if (year) p.set('year', year);
+
+  const res = await fetch('/api/photos?' + p.toString());
+  const data = await res.json();
+  state.catTotal = data.total_matches;
+
+  document.getElementById('catSummary').textContent = `${data.total_matches.toLocaleString()} matching files`;
+  document.getElementById('catPageInfo').textContent =
+    `Showing ${data.photos.length ? state.catOffset + 1 : 0}–${state.catOffset + data.photos.length} of ${data.total_matches}`;
+
+  document.getElementById('catBody').innerHTML = data.photos.map(f => `
+    <tr>
+      <td><span class="${pillClass(f.format_category)}">${esc(f.format_label)}</span></td>
+      <td>${fmtBytes(f.size)}</td>
+      <td>${f.width && f.height ? `${f.width}×${f.height}` : '—'}</td>
+      <td>${esc(f.date_taken || '—')}</td>
+      <td>${esc(f.camera_model || '—')}</td>
+      <td class="mono">${esc(f.path)}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="6" class="file-meta">No files match your search.</td></tr>';
+}
+
+document.getElementById('btnExactSearch').addEventListener('click', () => { state.exactOffset = 0; loadExact(); });
+document.getElementById('exactPrev').addEventListener('click', () => { state.exactOffset = Math.max(0, state.exactOffset - PAGE_SIZE); loadExact(); });
+document.getElementById('exactNext').addEventListener('click', () => { if (state.exactOffset + PAGE_SIZE < state.exactTotal) { state.exactOffset += PAGE_SIZE; loadExact(); } });
+
+document.getElementById('btnFmtSearch').addEventListener('click', () => { state.fmtOffset = 0; loadFormat(); });
+document.getElementById('fmtPrev').addEventListener('click', () => { state.fmtOffset = Math.max(0, state.fmtOffset - PAGE_SIZE); loadFormat(); });
+document.getElementById('fmtNext').addEventListener('click', () => { if (state.fmtOffset + PAGE_SIZE < state.fmtTotal) { state.fmtOffset += PAGE_SIZE; loadFormat(); } });
+
+document.getElementById('btnCatSearch').addEventListener('click', () => { state.catOffset = 0; loadCatalog(); });
+document.getElementById('catPrev').addEventListener('click', () => { state.catOffset = Math.max(0, state.catOffset - PAGE_SIZE); loadCatalog(); });
+document.getElementById('catNext').addEventListener('click', () => { if (state.catOffset + PAGE_SIZE < state.catTotal) { state.catOffset += PAGE_SIZE; loadCatalog(); } });
+
+(async function init() {
+  await Promise.all([loadHealth(), loadStats(), loadScanStatus(), loadHistory()]);
+  setInterval(async () => {
+    const running = await loadScanStatus();
+    if (running) await loadStats();
+  }, 2000);
+})();
+</script>
+</body>
+</html>

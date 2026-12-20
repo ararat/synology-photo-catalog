@@ -1,0 +1,39 @@
+[package]
+name = "synology-photo-catalog"
+version = "0.1.0"
+edition = "2021"
+description = "Read-only Synology NAS photo catalog, exact duplicate finder, and cross-format duplicate finder with Web UI and REST API"
+
+[dependencies]
+# CLI
+clap = { version = "=4.4.18", features = ["derive"] }
+
+# File walking & parallelism
+walkdir = "2"
+rayon = "=1.8.0"
+crossbeam-channel = "0.5"
+num_cpus = "1"
+
+# Fast non-cryptographic hashing
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+# Header-only EXIF & image dimension extraction (no full pixel decoding)
+kamadak-exif = "0.5"
+imagesize = "=0.12.0"
+
+# Embedded SQLite database
+rusqlite = { version = "0.30", features = ["bundled"] }
+
+# Lightweight embedded HTTP server for Web UI & REST API (low RAM on DS418play)
+tiny_http = "0.12"
+
+# Serialization & error handling
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+strip = true
