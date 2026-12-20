@@ -12,5 +12,6 @@ pub mod export;
 pub mod formats;
 pub mod hasher;
 pub mod metadata;
+pub mod metrics;
 pub mod scanner;
 pub mod server;

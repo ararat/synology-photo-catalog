@@ -1,8 +1,9 @@
 //! Streaming, low-memory, crash-resumable background scan engine.
 //!
 //! Uses bounded `crossbeam-channel` queues (`scanner -> I/O workers -> batched
-//! SQLite writer`) so millions of photos can be indexed on a 2 GB RAM Synology
-//! DS418play with constant memory usage and live progress reporting.
+//! SQLite writer`) with compact `xxh3_128` path-hash caching and real-time
+//! atomic progress telemetry so millions of photos can be indexed on a 2 GB RAM
+//! Synology DS418play with low, predictable memory usage.
 
 use anyhow::Result;
 use crossbeam_channel::bounded;
@@ -13,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
+use xxhash_rust::xxh3::xxh3_128;
 
 use crate::database::{Database, IndexedPhoto};
 use crate::hasher::hash_file_streaming;
@@ -38,7 +40,36 @@ impl ScanConfig {
             io_threads: num_cpus::get().clamp(2, 4),
             follow_symlinks: false,
             skip_empty: true,
-            batch_size: 2000,
+            batch_size: 500,
+        }
+    }
+}
+
+/// Live atomic counters updated per-file so the Web UI sees instant progress
+/// without waiting for SQLite batch commits.
+#[derive(Default)]
+pub struct LiveScanCounters {
+    pub discovered: AtomicU64,
+    pub cached: AtomicU64,
+    pub indexed: AtomicU64,
+    pub full_hashed: AtomicU64,
+    pub errors: AtomicU64,
+    pub current_path: Mutex<Option<String>>,
+}
+
+impl LiveScanCounters {
+    pub fn reset(&self) {
+        self.discovered.store(0, Ordering::Relaxed);
+        self.cached.store(0, Ordering::Relaxed);
+        self.indexed.store(0, Ordering::Relaxed);
+        self.full_hashed.store(0, Ordering::Relaxed);
+        self.errors.store(0, Ordering::Relaxed);
+        *self.current_path.lock().unwrap() = None;
+    }
+
+    pub fn set_current_path(&self, path: String) {
+        if let Ok(mut guard) = self.current_path.try_lock() {
+            *guard = Some(path);
         }
     }
 }
@@ -49,6 +80,8 @@ pub struct ScanStatusSnapshot {
     pub running: bool,
     pub scan_id: Option<i64>,
     pub phase: String,
+    /// 0=idle, 1=loading_cache, 2=scanning_and_indexing, 3=pruning, 4=full_hashing, 5=done
+    pub phase_step: u8,
     pub roots: Vec<String>,
     pub files_discovered: u64,
     pub files_cached: u64,
@@ -57,6 +90,9 @@ pub struct ScanStatusSnapshot {
     pub files_full_hashed: u64,
     pub stale_pruned: u64,
     pub errors: u64,
+    pub current_path: Option<String>,
+    pub elapsed_secs: u64,
+    pub files_per_sec: f64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
     pub last_error: Option<String>,
@@ -68,6 +104,7 @@ impl Default for ScanStatusSnapshot {
             running: false,
             scan_id: None,
             phase: "idle".to_string(),
+            phase_step: 0,
             roots: Vec::new(),
             files_discovered: 0,
             files_cached: 0,
@@ -76,6 +113,9 @@ impl Default for ScanStatusSnapshot {
             files_full_hashed: 0,
             stale_pruned: 0,
             errors: 0,
+            current_path: None,
+            elapsed_secs: 0,
+            files_per_sec: 0.0,
             started_at: None,
             finished_at: None,
             last_error: None,
@@ -91,6 +131,7 @@ pub struct ScanManager {
     follow_symlinks: bool,
     skip_empty: bool,
     status: Arc<Mutex<ScanStatusSnapshot>>,
+    live: Arc<LiveScanCounters>,
     cancel_flag: Arc<AtomicBool>,
 }
 
@@ -109,6 +150,7 @@ impl ScanManager {
             follow_symlinks,
             skip_empty,
             status: Arc::new(Mutex::new(ScanStatusSnapshot::default())),
+            live: Arc::new(LiveScanCounters::default()),
             cancel_flag: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -117,8 +159,33 @@ impl ScanManager {
         &self.default_roots
     }
 
+    /// Return an up-to-the-millisecond snapshot by merging atomic live counters.
     pub fn status(&self) -> ScanStatusSnapshot {
-        self.status.lock().unwrap().clone()
+        let mut snap = self.status.lock().unwrap().clone();
+        if snap.running {
+            snap.files_discovered = self.live.discovered.load(Ordering::Relaxed);
+            snap.files_cached = self.live.cached.load(Ordering::Relaxed);
+            snap.files_indexed = self.live.indexed.load(Ordering::Relaxed);
+            snap.files_full_hashed = self.live.full_hashed.load(Ordering::Relaxed);
+            snap.errors = self.live.errors.load(Ordering::Relaxed);
+            snap.current_path = self.live.current_path.lock().unwrap().clone();
+        }
+        if let Some(started) = snap.started_at {
+            let end = snap.finished_at.unwrap_or_else(now_unix_secs);
+            let elapsed = end.saturating_sub(started) as u64;
+            snap.elapsed_secs = elapsed;
+            let processed = if snap.phase == "full_hashing" {
+                snap.files_full_hashed
+            } else {
+                snap.files_discovered
+            };
+            snap.files_per_sec = if elapsed > 0 {
+                ((processed as f64 / elapsed as f64) * 10.0).round() / 10.0
+            } else {
+                processed as f64
+            };
+        }
+        snap
     }
 
     pub fn cancel(&self) -> bool {
@@ -144,6 +211,7 @@ impl ScanManager {
         // Validate roots upfront before spawning
         let _ = canonicalize_roots(&roots)?;
 
+        self.live.reset();
         {
             let mut guard = self.status.lock().unwrap();
             if guard.running {
@@ -152,6 +220,7 @@ impl ScanManager {
             *guard = ScanStatusSnapshot {
                 running: true,
                 phase: "starting".to_string(),
+                phase_step: 1,
                 roots: roots.iter().map(|p| p.display().to_string()).collect(),
                 started_at: Some(now_unix_secs()),
                 ..Default::default()
@@ -166,14 +235,15 @@ impl ScanManager {
             io_threads: self.io_threads,
             follow_symlinks: self.follow_symlinks,
             skip_empty: self.skip_empty,
-            batch_size: 2000,
+            batch_size: 500,
         };
 
         let status_arc = Arc::clone(&self.status);
+        let live_arc = Arc::clone(&self.live);
         let cancel_arc = Arc::clone(&self.cancel_flag);
 
         thread::spawn(move || {
-            if let Err(err) = run_scan_blocking(&config, &status_arc, &cancel_arc) {
+            if let Err(err) = run_scan_with_live(&config, &status_arc, &live_arc, &cancel_arc) {
                 let mut guard = status_arc.lock().unwrap();
                 guard.running = false;
                 guard.phase = "failed".to_string();
@@ -197,6 +267,16 @@ pub fn run_scan_blocking(
     status: &Arc<Mutex<ScanStatusSnapshot>>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<ScanStatusSnapshot> {
+    let live = Arc::new(LiveScanCounters::default());
+    run_scan_with_live(config, status, &live, cancel)
+}
+
+fn run_scan_with_live(
+    config: &ScanConfig,
+    status: &Arc<Mutex<ScanStatusSnapshot>>,
+    live: &Arc<LiveScanCounters>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<ScanStatusSnapshot> {
     let canon_roots = canonicalize_roots(&config.roots)?;
     let root_strings: Vec<String> = canon_roots
         .iter()
@@ -211,28 +291,26 @@ pub fn run_scan_blocking(
         s.running = true;
         s.scan_id = Some(scan_id);
         s.phase = "loading_cache".to_string();
+        s.phase_step = 1;
         s.roots = root_strings.clone();
         if s.started_at.is_none() {
             s.started_at = Some(now_unix_secs());
         }
     }
 
-    // 1. Preload (path -> (size, mtime)) once into RAM
-    let cache_map = Arc::new(db.load_cache_map()?);
+    // 1. Preload compact (xxh3_128(path) -> (size, mtime)) only for target roots (~32 B/row)
+    let cache_map = Arc::new(db.load_cache_map_for_roots(&root_strings)?);
 
     {
         let mut s = status.lock().unwrap();
         s.phase = "scanning_and_indexing".to_string();
+        s.phase_step = 2;
     }
 
     // 2. Bounded streaming pipeline: Scanner -> I/O Workers -> Single Batched DB Writer
-    let (scan_tx, scan_rx) = bounded::<ScanEntry>(4096);
-    let (db_tx, db_rx) = bounded::<DbMessage>(4096);
-
-    let discovered_ctr = Arc::new(AtomicU64::new(0));
-    let cached_ctr = Arc::new(AtomicU64::new(0));
-    let indexed_ctr = Arc::new(AtomicU64::new(0));
-    let errors_ctr = Arc::new(AtomicU64::new(0));
+    // Small 512-item bounds keep RAM flat while saturating NAS HDD I/O.
+    let (scan_tx, scan_rx) = bounded::<ScanEntry>(512);
+    let (db_tx, db_rx) = bounded::<DbMessage>(512);
 
     // Scanner thread
     let scanner_roots = canon_roots.clone();
@@ -257,22 +335,23 @@ pub fn run_scan_blocking(
         let tx = db_tx.clone();
         let cache = Arc::clone(&cache_map);
         let cancel_w = Arc::clone(cancel);
-        let disc = Arc::clone(&discovered_ctr);
-        let cach = Arc::clone(&cached_ctr);
-        let ind = Arc::clone(&indexed_ctr);
-        let errs = Arc::clone(&errors_ctr);
+        let live_w = Arc::clone(live);
 
         worker_handles.push(thread::spawn(move || {
             for entry in rx {
                 if cancel_w.load(Ordering::Relaxed) {
                     break;
                 }
-                disc.fetch_add(1, Ordering::Relaxed);
+                let n = live_w.discovered.fetch_add(1, Ordering::Relaxed) + 1;
                 let path_str = entry.path.to_string_lossy().to_string();
+                if n % 16 == 1 {
+                    live_w.set_current_path(path_str.clone());
+                }
 
-                if let Some(&(cached_size, cached_mtime)) = cache.get(&path_str) {
+                let path_hash = xxh3_128(path_str.as_bytes());
+                if let Some(&(cached_size, cached_mtime)) = cache.get(&path_hash) {
                     if cached_size == entry.size && cached_mtime == entry.modified_time {
-                        cach.fetch_add(1, Ordering::Relaxed);
+                        live_w.cached.fetch_add(1, Ordering::Relaxed);
                         if tx.send(DbMessage::TouchSeen(path_str)).is_err() {
                             break;
                         }
@@ -282,7 +361,7 @@ pub fn run_scan_blocking(
 
                 match inspect_file_header(&entry.path, entry.size) {
                     Ok(insp) => {
-                        ind.fetch_add(1, Ordering::Relaxed);
+                        live_w.indexed.fetch_add(1, Ordering::Relaxed);
                         let item = IndexedPhoto {
                             entry,
                             metadata: insp.metadata,
@@ -294,7 +373,7 @@ pub fn run_scan_blocking(
                         }
                     }
                     Err(_) => {
-                        errs.fetch_add(1, Ordering::Relaxed);
+                        live_w.errors.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -316,13 +395,7 @@ pub fn run_scan_blocking(
                 if touch_buf.len() >= batch_size {
                     db.batch_touch_seen(&touch_buf, scan_id)?;
                     touch_buf.clear();
-                    sync_counters(
-                        status,
-                        &discovered_ctr,
-                        &cached_ctr,
-                        &indexed_ctr,
-                        &errors_ctr,
-                    );
+                    sync_counters(status, live);
                 }
             }
             DbMessage::Upsert(item) => {
@@ -330,13 +403,7 @@ pub fn run_scan_blocking(
                 if upsert_buf.len() >= batch_size {
                     db.batch_upsert_indexed(&upsert_buf, scan_id)?;
                     upsert_buf.clear();
-                    sync_counters(
-                        status,
-                        &discovered_ctr,
-                        &cached_ctr,
-                        &indexed_ctr,
-                        &errors_ctr,
-                    );
+                    sync_counters(status, live);
                 }
             }
         }
@@ -352,28 +419,25 @@ pub fn run_scan_blocking(
         upsert_buf.clear();
     }
 
-    // Join scanner and workers
+    // Join scanner and workers, then immediately free cache_map RAM before phase 3 & 4
     let _ = scanner_handle.join();
     for h in worker_handles {
         let _ = h.join();
     }
-    sync_counters(
-        status,
-        &discovered_ctr,
-        &cached_ctr,
-        &indexed_ctr,
-        &errors_ctr,
-    );
+    drop(cache_map);
+    sync_counters(status, live);
 
     if cancel.load(Ordering::Relaxed) {
-        let snap = finalize_scan(&db, status, scan_id, "cancelled", 0, 0)?;
+        let snap = finalize_scan(&db, status, live, scan_id, "cancelled", 0, 0)?;
+        db.checkpoint_wal();
         return Ok(snap);
     }
 
-    // 3. Prune files under scanned roots that were not seen in this scan
+    // 3. Prune stale DB rows under scanned roots that were not seen in this scan
     {
         let mut s = status.lock().unwrap();
         s.phase = "pruning".to_string();
+        s.phase_step = 3;
     }
     let stale_pruned = db.prune_unseen_for_roots(&root_strings, scan_id)?;
 
@@ -381,6 +445,7 @@ pub fn run_scan_blocking(
     {
         let mut s = status.lock().unwrap();
         s.phase = "full_hashing".to_string();
+        s.phase_step = 4;
         s.stale_pruned = stale_pruned;
     }
 
@@ -397,15 +462,22 @@ pub fn run_scan_blocking(
             .num_threads(worker_count)
             .build()?;
 
-        // Process in chunks of 500 so progress updates & SQLite commits happen incrementally
-        for chunk in to_full_hash.chunks(500) {
+        // Process in chunks of 250 so progress updates & SQLite commits happen frequently
+        for chunk in to_full_hash.chunks(250) {
             if cancel.load(Ordering::Relaxed) {
-                let snap =
-                    finalize_scan(&db, status, scan_id, "cancelled", total_full_hashed, stale_pruned)?;
+                let snap = finalize_scan(
+                    &db,
+                    status,
+                    live,
+                    scan_id,
+                    "cancelled",
+                    total_full_hashed,
+                    stale_pruned,
+                )?;
+                db.checkpoint_wal();
                 return Ok(snap);
             }
 
-            let chunk_errs = AtomicU64::new(0);
             let hashed: Vec<(String, u128)> = pool.install(|| {
                 chunk
                     .par_iter()
@@ -413,10 +485,14 @@ pub fn run_scan_blocking(
                         if cancel.load(Ordering::Relaxed) {
                             return None;
                         }
+                        live.set_current_path(path_str.clone());
                         match hash_file_streaming(std::path::Path::new(path_str)) {
-                            Ok(h) => Some((path_str.clone(), h)),
+                            Ok(h) => {
+                                live.full_hashed.fetch_add(1, Ordering::Relaxed);
+                                Some((path_str.clone(), h))
+                            }
                             Err(_) => {
-                                chunk_errs.fetch_add(1, Ordering::Relaxed);
+                                live.errors.fetch_add(1, Ordering::Relaxed);
                                 None
                             }
                         }
@@ -424,51 +500,71 @@ pub fn run_scan_blocking(
                     .collect()
             });
 
-            errors_ctr.fetch_add(chunk_errs.load(Ordering::Relaxed), Ordering::Relaxed);
             total_full_hashed += hashed.len() as u64;
             db.batch_update_full_hashes(&hashed)?;
 
             {
                 let mut s = status.lock().unwrap();
                 s.files_full_hashed = total_full_hashed;
-                s.errors = errors_ctr.load(Ordering::Relaxed);
+                s.errors = live.errors.load(Ordering::Relaxed);
             }
         }
     }
 
-    let snap = finalize_scan(&db, status, scan_id, "completed", total_full_hashed, stale_pruned)?;
+    let snap = finalize_scan(
+        &db,
+        status,
+        live,
+        scan_id,
+        "completed",
+        total_full_hashed,
+        stale_pruned,
+    )?;
+    db.checkpoint_wal();
     Ok(snap)
 }
 
-fn sync_counters(
-    status: &Arc<Mutex<ScanStatusSnapshot>>,
-    discovered: &AtomicU64,
-    cached: &AtomicU64,
-    indexed: &AtomicU64,
-    errors: &AtomicU64,
-) {
+fn sync_counters(status: &Arc<Mutex<ScanStatusSnapshot>>, live: &Arc<LiveScanCounters>) {
     let mut s = status.lock().unwrap();
-    s.files_discovered = discovered.load(Ordering::Relaxed);
-    s.files_cached = cached.load(Ordering::Relaxed);
-    s.files_indexed = indexed.load(Ordering::Relaxed);
-    s.errors = errors.load(Ordering::Relaxed);
+    s.files_discovered = live.discovered.load(Ordering::Relaxed);
+    s.files_cached = live.cached.load(Ordering::Relaxed);
+    s.files_indexed = live.indexed.load(Ordering::Relaxed);
+    s.files_full_hashed = live.full_hashed.load(Ordering::Relaxed);
+    s.errors = live.errors.load(Ordering::Relaxed);
 }
 
 fn finalize_scan(
     db: &Database,
     status: &Arc<Mutex<ScanStatusSnapshot>>,
+    live: &Arc<LiveScanCounters>,
     scan_id: i64,
     final_state: &str,
     full_hashed: u64,
     stale_pruned: u64,
 ) -> Result<ScanStatusSnapshot> {
+    let now = now_unix_secs();
     let snap = {
         let mut s = status.lock().unwrap();
         s.running = false;
         s.phase = final_state.to_string();
+        s.phase_step = if final_state == "completed" { 5 } else { s.phase_step };
+        s.files_discovered = live.discovered.load(Ordering::Relaxed);
+        s.files_cached = live.cached.load(Ordering::Relaxed);
+        s.files_indexed = live.indexed.load(Ordering::Relaxed);
         s.files_full_hashed = full_hashed;
         s.stale_pruned = stale_pruned;
-        s.finished_at = Some(now_unix_secs());
+        s.errors = live.errors.load(Ordering::Relaxed);
+        s.current_path = None;
+        s.finished_at = Some(now);
+        if let Some(started) = s.started_at {
+            let elapsed = now.saturating_sub(started) as u64;
+            s.elapsed_secs = elapsed;
+            s.files_per_sec = if elapsed > 0 {
+                ((s.files_discovered as f64 / elapsed as f64) * 10.0).round() / 10.0
+            } else {
+                s.files_discovered as f64
+            };
+        }
         s.clone()
     };
 

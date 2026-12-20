@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
+use xxhash_rust::xxh3::xxh3_128;
 
 use crate::formats::{classify_path, normalized_stem, FormatCategory};
 
@@ -95,7 +96,16 @@ pub fn canonicalize_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
             out.push(canon);
         }
     }
-    Ok(out)
+    // Sort shortest paths first and drop any root nested inside another root
+    // so the scanner never visits the same subtree twice without needing a huge HashSet.
+    out.sort_by_key(|p| p.components().count());
+    let mut non_overlapping: Vec<PathBuf> = Vec::with_capacity(out.len());
+    for candidate in out {
+        if !non_overlapping.iter().any(|parent| candidate.starts_with(parent)) {
+            non_overlapping.push(candidate);
+        }
+    }
+    Ok(non_overlapping)
 }
 
 /// Stream discovered image/RAW/PSD files from `roots` into `tx`.
@@ -110,7 +120,12 @@ pub fn stream_scan_directories(
 ) -> Result<WalkStats> {
     let canon_roots = canonicalize_roots(roots)?;
     let mut stats = WalkStats::default();
-    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    // Only track seen path hashes when following symlinks (otherwise non-overlapping roots guarantee uniqueness).
+    let mut seen_hashes: Option<HashSet<u128>> = if follow_symlinks {
+        Some(HashSet::new())
+    } else {
+        None
+    };
 
     for root in &canon_roots {
         if cancel.load(Ordering::Relaxed) {
@@ -162,9 +177,11 @@ pub fn stream_scan_directories(
             }
 
             let path_buf = path.to_path_buf();
-            // Deduplicate if overlapping roots were supplied (e.g. /photos and /photos/2024)
-            if !seen_paths.insert(path_buf.clone()) {
-                continue;
+            if let Some(ref mut seen) = seen_hashes {
+                let h = xxh3_128(path_buf.to_string_lossy().as_bytes());
+                if !seen.insert(h) {
+                    continue;
+                }
             }
 
             let dir_path = path_buf

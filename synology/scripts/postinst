@@ -7,6 +7,12 @@ VOL="${wizard_volume:-/volume1}"
 SHARE="${wizard_share_name:-photo}"
 ROOT_PATH="${VOL}/${SHARE}"
 
+# Disable Btrfs Copy-on-Write (No-CoW) on the package var directory before SQLite creates photos.db.
+# Non-fatal on ext4 or if chattr is unavailable.
+if command -v chattr >/dev/null 2>&1 && [ -d "${SYNOPKG_PKGVAR}" ]; then
+    chattr +C "${SYNOPKG_PKGVAR}" 2>/dev/null || true
+fi
+
 if [ ! -f "${CONFIG_FILE}" ] || [ -n "${wizard_share_name}" ]; then
     cat > "${CONFIG_FILE}" <<EOF
 # PhotoCatalog configuration (Read-Only NAS Scanner)

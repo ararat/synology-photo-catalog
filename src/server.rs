@@ -17,6 +17,7 @@ use crate::export::{
     custom_paths_to_csv, custom_paths_to_txt, exact_groups_to_csv, exact_groups_to_txt,
     format_groups_to_csv, format_groups_to_txt,
 };
+use crate::metrics::SystemMetricsSampler;
 
 /// Embedded single-page Web UI served at `/`.
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -25,6 +26,17 @@ const INDEX_HTML: &str = include_str!("../web/index.html");
 pub struct AppState {
     pub db_path: PathBuf,
     pub scan_manager: ScanManager,
+    pub metrics: SystemMetricsSampler,
+}
+
+impl AppState {
+    pub fn new(db_path: PathBuf, scan_manager: ScanManager) -> Self {
+        Self {
+            db_path,
+            scan_manager,
+            metrics: SystemMetricsSampler::new(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -61,21 +73,33 @@ struct BrowseResponse {
     error: Option<String>,
 }
 
-/// Start the HTTP server on `bind_addr` (e.g. `"0.0.0.0:8080"`).
+/// Start the HTTP server on `bind_addr` (e.g. `"0.0.0.0:8080"`) with a fixed
+/// 4-thread worker pool so concurrent requests never pile up unbounded SQLite caches.
 pub fn run_server(bind_addr: &str, state: Arc<AppState>) -> Result<()> {
-    let server = Server::http(bind_addr)
-        .map_err(|e| anyhow::anyhow!("Failed to bind HTTP server on {}: {}", bind_addr, e))?;
+    let server = Arc::new(
+        Server::http(bind_addr)
+            .map_err(|e| anyhow::anyhow!("Failed to bind HTTP server on {}: {}", bind_addr, e))?,
+    );
 
     eprintln!(
-        "synology-photo-catalog listening on http://{} (STRICT READ-ONLY MODE)",
+        "synology-photo-catalog listening on http://{} (STRICT READ-ONLY MODE, 4 HTTP workers)",
         bind_addr
     );
 
-    for request in server.incoming_requests() {
+    let worker_count = 4;
+    let mut handles = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
+        let srv = Arc::clone(&server);
         let st = Arc::clone(&state);
-        std::thread::spawn(move || {
-            handle_request(request, &st);
-        });
+        handles.push(std::thread::spawn(move || {
+            for request in srv.incoming_requests() {
+                handle_request(request, &st);
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.join();
     }
 
     Ok(())
@@ -113,13 +137,17 @@ pub fn handle_request(mut request: Request, state: &AppState) {
             };
             json_response(200, &body)
         }
+        (Method::Get, "/api/system") => {
+            let m = state.metrics.sample(&state.db_path);
+            json_response(200, &m)
+        }
         (Method::Get, "/api/browse") => {
             let req_path = query.get("path").map(|s| s.trim()).unwrap_or("");
             let body = browse_directories(req_path);
             json_response(200, &body)
         }
         (Method::Get, "/api/stats") => {
-            Database::open(&state.db_path)
+            Database::open_readonly(&state.db_path)
                 .and_then(|db| db.get_stats())
                 .and_then(|stats| json_response(200, &stats))
         }
@@ -129,7 +157,7 @@ pub fn handle_request(mut request: Request, state: &AppState) {
         }
         (Method::Get, "/api/scans/history") => {
             let limit = parse_usize(&query, "limit").unwrap_or(20);
-            Database::open(&state.db_path)
+            Database::open_readonly(&state.db_path)
                 .and_then(|db| db.get_scan_history(limit))
                 .and_then(|rows| json_response(200, &rows))
         }
@@ -170,7 +198,7 @@ pub fn handle_request(mut request: Request, state: &AppState) {
                 limit: parse_usize(&query, "limit"),
                 offset: parse_usize(&query, "offset"),
             };
-            Database::open(&state.db_path)
+            Database::open_readonly(&state.db_path)
                 .and_then(|db| db.query_exact_duplicates(&filter))
                 .and_then(|page| json_response(200, &page))
         }
@@ -182,7 +210,7 @@ pub fn handle_request(mut request: Request, state: &AppState) {
                 limit: parse_usize(&query, "limit"),
                 offset: parse_usize(&query, "offset"),
             };
-            Database::open(&state.db_path)
+            Database::open_readonly(&state.db_path)
                 .and_then(|db| db.query_format_duplicates(&filter))
                 .and_then(|page| json_response(200, &page))
         }
@@ -198,7 +226,7 @@ pub fn handle_request(mut request: Request, state: &AppState) {
                 limit: parse_usize(&query, "limit"),
                 offset: parse_usize(&query, "offset"),
             };
-            Database::open(&state.db_path)
+            Database::open_readonly(&state.db_path)
                 .and_then(|db| db.query_photos(&filter))
                 .and_then(|page| json_response(200, &page))
         }
@@ -217,7 +245,7 @@ pub fn handle_request(mut request: Request, state: &AppState) {
                 limit: Some(usize::MAX),
                 offset: Some(0),
             };
-            Database::open(&state.db_path)
+            Database::open_readonly(&state.db_path)
                 .and_then(|db| db.query_exact_duplicates(&filter))
                 .and_then(|page| match fmt.as_str() {
                     "json" => download_response(
@@ -250,7 +278,7 @@ pub fn handle_request(mut request: Request, state: &AppState) {
                 limit: Some(usize::MAX),
                 offset: Some(0),
             };
-            Database::open(&state.db_path)
+            Database::open_readonly(&state.db_path)
                 .and_then(|db| db.query_format_duplicates(&filter))
                 .and_then(|page| match fmt.as_str() {
                     "json" => download_response(

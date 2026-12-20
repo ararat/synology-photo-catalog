@@ -131,10 +131,7 @@ fn main() -> Result<()> {
                 follow_symlinks,
                 !include_empty,
             );
-            let state = Arc::new(AppState {
-                db_path: database,
-                scan_manager,
-            });
+            let state = Arc::new(AppState::new(database, scan_manager));
             run_server(&bind, state)?;
         }
 
@@ -151,7 +148,7 @@ fn main() -> Result<()> {
                 io_threads,
                 follow_symlinks,
                 skip_empty: !include_empty,
-                batch_size: 2000,
+                batch_size: 500,
             };
             let status = Arc::new(Mutex::new(ScanStatusSnapshot::default()));
             let cancel = Arc::new(AtomicBool::new(false));

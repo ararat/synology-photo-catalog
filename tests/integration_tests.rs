@@ -223,15 +223,15 @@ fn test_http_api_read_only_and_exports() {
     let server = Server::http("127.0.0.1:0").expect("bind ephemeral port");
     let addr = server.server_addr().to_ip().expect("ip addr");
 
-    let state = Arc::new(AppState {
-        db_path: db_path.clone(),
-        scan_manager: ScanManager::new(db_path, vec![dir.path().to_path_buf()], 2, false, true),
-    });
+    let state = Arc::new(AppState::new(
+        db_path.clone(),
+        ScanManager::new(db_path, vec![dir.path().to_path_buf()], 2, false, true),
+    ));
 
-    // Serve 6 test requests on a background thread
+    // Serve 7 test requests on a background thread
     let st_clone = Arc::clone(&state);
     let handle = std::thread::spawn(move || {
-        for _ in 0..6 {
+        for _ in 0..7 {
             if let Ok(req) = server.recv() {
                 handle_request(req, &st_clone);
             }
@@ -277,6 +277,12 @@ fn test_http_api_read_only_and_exports() {
     let browse_resp = http_get(&browse_url);
     assert!(browse_resp.contains("\"name\":\"dup\""));
     assert!(browse_resp.contains("\"readable\":true"));
+
+    // 7. System CPU/Memory/DB telemetry API
+    let sys_resp = http_get("/api/system");
+    assert!(sys_resp.contains("200 OK"));
+    assert!(sys_resp.contains("\"journal_mode\":\"WAL\""));
+    assert!(sys_resp.contains("\"db_size_bytes\""));
 
     handle.join().unwrap();
 }

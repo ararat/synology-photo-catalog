@@ -3,11 +3,12 @@
 //! exact + cross-format duplicate queries).
 
 use anyhow::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+use xxhash_rust::xxh3::xxh3_128;
 
 use crate::formats::{canonical_format_label, FormatCategory};
 use crate::metadata::PhotoMetadata;
@@ -170,7 +171,7 @@ pub struct Database {
 }
 
 impl Database {
-    /// Open or create a SQLite catalog database tuned for NAS workloads.
+    /// Open or create a SQLite catalog database tuned for low-RAM NAS workloads (writer).
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -180,14 +181,37 @@ impl Database {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "cache_size", -64000)?; // 64 MB
-        conn.pragma_update(None, "temp_store", "MEMORY")?;
-        conn.pragma_update(None, "mmap_size", 134_217_728i64)?; // 128 MB
+        conn.pragma_update(None, "cache_size", -16000)?; // 16 MB cap for 2 GB RAM NAS
+        conn.pragma_update(None, "temp_store", "FILE")?; // spill big sorts to disk, never OOM
+        conn.pragma_update(None, "mmap_size", 0i64)?; // let Linux page cache manage RAM
+        conn.pragma_update(None, "journal_size_limit", 67_108_864i64)?; // 64 MB WAL cap
+        conn.pragma_update(None, "wal_autocheckpoint", 1000)?; // checkpoint every ~4 MB
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
 
         let db = Self { conn };
         db.init_schema()?;
         Ok(db)
+    }
+
+    /// Open an existing catalog database in lightweight read-only mode for HTTP queries.
+    /// Uses an 8 MB cache and `mmap_size = 0` so concurrent Web UI requests stay tiny in RAM.
+    pub fn open_readonly(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Self::open(path);
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.pragma_update(None, "query_only", true)?;
+        conn.pragma_update(None, "cache_size", -8000)?; // 8 MB cap per HTTP worker
+        conn.pragma_update(None, "temp_store", "FILE")?;
+        conn.pragma_update(None, "mmap_size", 0i64)?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        Ok(Self { conn })
+    }
+
+    /// Checkpoint and truncate the SQLite WAL file after a scan completes.
+    pub fn checkpoint_wal(&self) {
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
     /// Create an in-memory database for unit tests.
@@ -336,23 +360,50 @@ impl Database {
         Ok(out)
     }
 
-    /// Preload `(path -> (file_size, modified_time))` once so workers skip unchanged files in RAM.
-    pub fn load_cache_map(&self) -> Result<HashMap<String, (u64, i64)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT path, file_size, modified_time FROM images")?;
+    /// Preload `(xxh3_128(path) -> (file_size, modified_time))` for the target roots
+    /// so workers skip unchanged files in RAM using ~32 bytes/row instead of full heap Strings.
+    pub fn load_cache_map_for_roots(&self, roots: &[String]) -> Result<HashMap<u128, (u64, i64)>> {
         let mut map = HashMap::new();
-        let rows = stmt.query_map([], |row| {
-            let path: String = row.get(0)?;
-            let size: i64 = row.get(1)?;
-            let mtime: i64 = row.get(2)?;
-            Ok((path, (size as u64, mtime)))
-        })?;
-        for r in rows {
-            let (k, v) = r?;
-            map.insert(k, v);
+        if roots.is_empty() {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT path, file_size, modified_time FROM images")?;
+            let rows = stmt.query_map([], |row| {
+                let path: String = row.get(0)?;
+                let size: i64 = row.get(1)?;
+                let mtime: i64 = row.get(2)?;
+                Ok((xxh3_128(path.as_bytes()), (size as u64, mtime)))
+            })?;
+            for r in rows {
+                let (k, v) = r?;
+                map.insert(k, v);
+            }
+        } else {
+            let placeholders = vec!["?"; roots.len()].join(", ");
+            let sql = format!(
+                "SELECT path, file_size, modified_time FROM images WHERE root_path IN ({})",
+                placeholders
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params_vec: Vec<rusqlite::types::Value> =
+                roots.iter().map(|r| r.clone().into()).collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |row| {
+                let path: String = row.get(0)?;
+                let size: i64 = row.get(1)?;
+                let mtime: i64 = row.get(2)?;
+                Ok((xxh3_128(path.as_bytes()), (size as u64, mtime)))
+            })?;
+            for r in rows {
+                let (k, v) = r?;
+                map.insert(k, v);
+            }
         }
         Ok(map)
+    }
+
+    /// Preload `(xxh3_128(path) -> (file_size, modified_time))` across the entire DB.
+    pub fn load_cache_map(&self) -> Result<HashMap<u128, (u64, i64)>> {
+        self.load_cache_map_for_roots(&[])
     }
 
     /// Stamp `last_seen_scan_id` on unchanged files in a single transaction.
@@ -525,106 +576,115 @@ impl Database {
     }
 
     /// Query paginated exact byte-for-byte duplicate groups.
+    ///
+    /// Computes totals and paginates `(file_size, file_hash)` keys directly in SQL,
+    /// then hydrates full `PhotoRecord` rows ONLY for the groups on the requested page
+    /// so browsing 100k+ duplicate files uses minimal RAM.
     pub fn query_exact_duplicates(&self, filter: &ExactDupFilter) -> Result<ExactDupPage> {
-        let mut stmt = self.conn.prepare(
-            "SELECT i.id, i.path, i.dir_path, i.file_name, i.stem, i.extension, i.format_category,
-                    i.file_size, i.modified_time, i.width, i.height, i.date_taken, i.year_taken,
-                    i.camera_make, i.camera_model, i.lens_model, i.iso, i.aperture,
-                    i.shutter_speed, i.focal_length_mm, i.gps_lat, i.gps_lon, i.file_hash
-             FROM images i
-             INNER JOIN (
-                 SELECT file_size, file_hash
-                 FROM images
-                 WHERE file_hash IS NOT NULL
-                 GROUP BY file_size, file_hash
-                 HAVING COUNT(*) > 1
-             ) d ON i.file_size = d.file_size AND i.file_hash = d.file_hash
-             ORDER BY i.file_size DESC, i.file_hash, i.path",
-        )?;
+        let mut where_parts = vec!["file_hash IS NOT NULL".to_string()];
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
 
-        let mut all_groups: Vec<ExactDuplicateGroup> = Vec::new();
-        let mut current_key: Option<(u64, u128)> = None;
-        let mut current_files: Vec<PhotoRecord> = Vec::new();
-
-        let rows = stmt.query_map([], |row| {
-            let record = photo_record_from_row(row)?;
-            let hash_bytes: Vec<u8> = row.get(22)?;
-            Ok((record, hash_bytes))
-        })?;
-
-        for row in rows {
-            let (record, hash_bytes) = row?;
-            if hash_bytes.len() != 16 {
-                continue;
-            }
-            let hash = u128::from_le_bytes(hash_bytes.try_into().unwrap());
-            let key = (record.size, hash);
-
-            match current_key {
-                Some(k) if k == key => current_files.push(record),
-                Some((prev_size, prev_hash)) => {
-                    push_exact_group(&mut all_groups, prev_size, prev_hash, &mut current_files);
-                    current_files = vec![record];
-                    current_key = Some(key);
-                }
-                None => {
-                    current_files = vec![record];
-                    current_key = Some(key);
-                }
-            }
+        if let Some(min_size) = filter.min_size {
+            where_parts.push("file_size >= ?".to_string());
+            bind_vals.push((min_size as i64).into());
         }
-        if let Some((prev_size, prev_hash)) = current_key {
-            push_exact_group(&mut all_groups, prev_size, prev_hash, &mut current_files);
-        }
+        let where_sql = where_parts.join(" AND ");
 
-        // Apply optional filters
         let path_needle = filter
             .path_contains
             .as_ref()
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
 
-        all_groups.retain(|g| {
-            if let Some(min_size) = filter.min_size {
-                if g.size < min_size {
-                    return false;
-                }
-            }
-            if let Some(ref needle) = path_needle {
-                if !g
-                    .files
-                    .iter()
-                    .any(|f| f.path.to_lowercase().contains(needle))
-                {
-                    return false;
-                }
-            }
-            true
-        });
+        let having_sql = if let Some(ref needle) = path_needle {
+            bind_vals.push(format!("%{}%", needle).into());
+            "HAVING COUNT(*) > 1 AND MAX(CASE WHEN LOWER(path) LIKE ? THEN 1 ELSE 0 END) = 1"
+        } else {
+            "HAVING COUNT(*) > 1"
+        };
 
-        // Sort by wasted_bytes DESC, then first path ASC
-        all_groups.sort_by(|a, b| {
-            b.wasted_bytes
-                .cmp(&a.wasted_bytes)
-                .then_with(|| a.files[0].path.cmp(&b.files[0].path))
-        });
-
-        let total_groups = all_groups.len();
-        let total_duplicate_files: usize = all_groups.iter().map(|g| g.file_count).sum();
-        let total_wasted_bytes: u64 = all_groups.iter().map(|g| g.wasted_bytes).sum();
+        // 1. Summary totals in a single lightweight SQL aggregate
+        let summary_sql = format!(
+            "SELECT COUNT(*), COALESCE(SUM(cnt), 0), COALESCE(SUM(file_size * (cnt - 1)), 0)
+             FROM (
+                 SELECT file_size, COUNT(*) AS cnt
+                 FROM images
+                 WHERE {where_sql}
+                 GROUP BY file_size, file_hash
+                 {having_sql}
+             )"
+        );
+        let (total_groups, total_duplicate_files, total_wasted_bytes): (i64, i64, i64) =
+            self.conn.query_row(
+                &summary_sql,
+                rusqlite::params_from_iter(bind_vals.iter()),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
 
         let offset = filter.offset.unwrap_or(0);
         let limit = filter.limit.unwrap_or(100);
-        let groups = all_groups
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .collect();
+        if limit == 0 || total_groups == 0 {
+            return Ok(ExactDupPage {
+                total_groups: total_groups as usize,
+                total_duplicate_files: total_duplicate_files as usize,
+                total_wasted_bytes: total_wasted_bytes as u64,
+                groups: Vec::new(),
+            });
+        }
+
+        // 2. Paginate ONLY the group keys in SQL
+        let page_keys_sql = format!(
+            "SELECT file_size, file_hash
+             FROM images
+             WHERE {where_sql}
+             GROUP BY file_size, file_hash
+             {having_sql}
+             ORDER BY (file_size * (COUNT(*) - 1)) DESC, file_size DESC, MIN(path) ASC
+             LIMIT ? OFFSET ?"
+        );
+        let mut key_binds = bind_vals;
+        let sql_limit: i64 = if limit == usize::MAX {
+            -1
+        } else {
+            limit.min(i64::MAX as usize) as i64
+        };
+        key_binds.push(sql_limit.into());
+        key_binds.push((offset.min(i64::MAX as usize) as i64).into());
+
+        let mut key_stmt = self.conn.prepare(&page_keys_sql)?;
+        let keys: Vec<(i64, Vec<u8>)> = key_stmt
+            .query_map(rusqlite::params_from_iter(key_binds.iter()), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        // 3. Hydrate full PhotoRecord rows ONLY for the selected page's groups
+        let mut file_stmt = self.conn.prepare(
+            "SELECT id, path, dir_path, file_name, stem, extension, format_category,
+                    file_size, modified_time, width, height, date_taken, year_taken,
+                    camera_make, camera_model, lens_model, iso, aperture,
+                    shutter_speed, focal_length_mm, gps_lat, gps_lon
+             FROM images
+             WHERE file_size = ?1 AND file_hash = ?2
+             ORDER BY path ASC",
+        )?;
+
+        let mut groups = Vec::with_capacity(keys.len());
+        for (size_i64, hash_bytes) in keys {
+            if hash_bytes.len() != 16 {
+                continue;
+            }
+            let hash = u128::from_le_bytes(hash_bytes.as_slice().try_into().unwrap());
+            let mut files: Vec<PhotoRecord> = file_stmt
+                .query_map(params![size_i64, hash_bytes.as_slice()], photo_record_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            push_exact_group(&mut groups, size_i64 as u64, hash, &mut files);
+        }
 
         Ok(ExactDupPage {
-            total_groups,
-            total_duplicate_files,
-            total_wasted_bytes,
+            total_groups: total_groups as usize,
+            total_duplicate_files: total_duplicate_files as usize,
+            total_wasted_bytes: total_wasted_bytes as u64,
             groups,
         })
     }
@@ -632,22 +692,29 @@ impl Database {
     /// Query **Format Duplicates**: files representing the same image in different
     /// formats (e.g., `JPG + CR2`, `JPG + PSD`, `CR2 + PSD`).
     ///
-    /// Combines two complementary signals without pixel decoding:
-    /// 1. Same directory + normalized filename stem (`same_folder_stem`)
-    /// 2. Same EXIF `date_taken` + `camera_model` across any directory (`exif_match`)
-    ///
-    /// Overlapping matches are merged into unified groups and tagged as `stem_and_exif`
-    /// when both signals agree.
+    /// Runs Union-Find over lightweight `(id, format, category, size)` nodes and
+    /// hydrates full `PhotoRecord` rows ONLY for the paginated page (0 rows when
+    /// `limit == Some(0)` in `get_stats()`), reducing RAM usage by >10x.
     pub fn query_format_duplicates(&self, filter: &FormatDupFilter) -> Result<FormatDupPage> {
-        // 1. Collect candidate records from same-folder+stem groups with >1 file
-        let mut by_id: HashMap<i64, PhotoRecord> = HashMap::new();
+        struct LiteNode {
+            format_label: String,
+            format_category: FormatCategory,
+            size: u64,
+            path_lower: Option<String>,
+        }
+
+        let path_needle = filter
+            .path_contains
+            .as_ref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let need_path = path_needle.is_some();
+
+        let mut by_id: HashMap<i64, LiteNode> = HashMap::new();
         let mut stem_groups: Vec<Vec<i64>> = Vec::new();
         {
-            let mut stmt = self.conn.prepare(
-                "SELECT i.id, i.path, i.dir_path, i.file_name, i.stem, i.extension, i.format_category,
-                        i.file_size, i.modified_time, i.width, i.height, i.date_taken, i.year_taken,
-                        i.camera_make, i.camera_model, i.lens_model, i.iso, i.aperture,
-                        i.shutter_speed, i.focal_length_mm, i.gps_lat, i.gps_lon
+            let sql = if need_path {
+                "SELECT i.id, i.dir_path, i.stem, i.extension, i.format_category, i.file_size, i.path
                  FROM images i
                  INNER JOIN (
                      SELECT dir_path, stem
@@ -656,18 +723,46 @@ impl Database {
                      GROUP BY dir_path, stem
                      HAVING COUNT(*) > 1
                  ) s ON i.dir_path = s.dir_path AND i.stem = s.stem
-                 ORDER BY i.dir_path, i.stem, i.path",
-            )?;
-
+                 ORDER BY i.dir_path, i.stem, i.id"
+            } else {
+                "SELECT i.id, i.dir_path, i.stem, i.extension, i.format_category, i.file_size, ''
+                 FROM images i
+                 INNER JOIN (
+                     SELECT dir_path, stem
+                     FROM images
+                     WHERE stem != ''
+                     GROUP BY dir_path, stem
+                     HAVING COUNT(*) > 1
+                 ) s ON i.dir_path = s.dir_path AND i.stem = s.stem
+                 ORDER BY i.dir_path, i.stem, i.id"
+            };
+            let mut stmt = self.conn.prepare(sql)?;
             let mut cur_key: Option<(String, String)> = None;
             let mut cur_ids: Vec<i64> = Vec::new();
 
-            let rows = stmt.query_map([], photo_record_from_row)?;
+            let rows = stmt.query_map([], |row| {
+                let id: i64 = row.get(0)?;
+                let dir: String = row.get(1)?;
+                let stem: String = row.get(2)?;
+                let ext: String = row.get(3)?;
+                let cat: String = row.get(4)?;
+                let size: i64 = row.get(5)?;
+                let path: String = row.get(6)?;
+                Ok((id, dir, stem, ext, cat, size as u64, path))
+            })?;
             for row in rows {
-                let rec = row?;
-                let id = rec.id;
-                let key = (rec.dir_path.clone(), rec.stem.clone());
-                by_id.entry(id).or_insert(rec);
+                let (id, dir, stem, ext, cat, size, path) = row?;
+                by_id.entry(id).or_insert_with(|| LiteNode {
+                    format_label: canonical_format_label(&ext),
+                    format_category: FormatCategory::from_db_str(&cat),
+                    size,
+                    path_lower: if need_path {
+                        Some(path.to_lowercase())
+                    } else {
+                        None
+                    },
+                });
+                let key = (dir, stem);
                 match &cur_key {
                     Some(k) if *k == key => cur_ids.push(id),
                     _ => {
@@ -684,14 +779,10 @@ impl Database {
             }
         }
 
-        // 2. Collect candidate records from EXIF (date_taken, camera_model) groups with >1 file
         let mut exif_groups: Vec<Vec<i64>> = Vec::new();
         {
-            let mut stmt = self.conn.prepare(
-                "SELECT i.id, i.path, i.dir_path, i.file_name, i.stem, i.extension, i.format_category,
-                        i.file_size, i.modified_time, i.width, i.height, i.date_taken, i.year_taken,
-                        i.camera_make, i.camera_model, i.lens_model, i.iso, i.aperture,
-                        i.shutter_speed, i.focal_length_mm, i.gps_lat, i.gps_lon
+            let sql = if need_path {
+                "SELECT i.id, i.date_taken, i.camera_model, i.extension, i.format_category, i.file_size, i.path
                  FROM images i
                  INNER JOIN (
                      SELECT date_taken, camera_model
@@ -701,21 +792,47 @@ impl Database {
                      GROUP BY date_taken, camera_model
                      HAVING COUNT(*) > 1
                  ) e ON i.date_taken = e.date_taken AND i.camera_model = e.camera_model
-                 ORDER BY i.date_taken, i.camera_model, i.path",
-            )?;
-
+                 ORDER BY i.date_taken, i.camera_model, i.id"
+            } else {
+                "SELECT i.id, i.date_taken, i.camera_model, i.extension, i.format_category, i.file_size, ''
+                 FROM images i
+                 INNER JOIN (
+                     SELECT date_taken, camera_model
+                     FROM images
+                     WHERE date_taken IS NOT NULL AND date_taken != ''
+                       AND camera_model IS NOT NULL AND camera_model != ''
+                     GROUP BY date_taken, camera_model
+                     HAVING COUNT(*) > 1
+                 ) e ON i.date_taken = e.date_taken AND i.camera_model = e.camera_model
+                 ORDER BY i.date_taken, i.camera_model, i.id"
+            };
+            let mut stmt = self.conn.prepare(sql)?;
             let mut cur_key: Option<(String, String)> = None;
             let mut cur_ids: Vec<i64> = Vec::new();
 
-            let rows = stmt.query_map([], photo_record_from_row)?;
+            let rows = stmt.query_map([], |row| {
+                let id: i64 = row.get(0)?;
+                let dt: String = row.get(1)?;
+                let cam: String = row.get(2)?;
+                let ext: String = row.get(3)?;
+                let cat: String = row.get(4)?;
+                let size: i64 = row.get(5)?;
+                let path: String = row.get(6)?;
+                Ok((id, dt, cam, ext, cat, size as u64, path))
+            })?;
             for row in rows {
-                let rec = row?;
-                let id = rec.id;
-                let key = (
-                    rec.date_taken.clone().unwrap_or_default(),
-                    rec.camera_model.clone().unwrap_or_default(),
-                );
-                by_id.entry(id).or_insert(rec);
+                let (id, dt, cam, ext, cat, size, path) = row?;
+                by_id.entry(id).or_insert_with(|| LiteNode {
+                    format_label: canonical_format_label(&ext),
+                    format_category: FormatCategory::from_db_str(&cat),
+                    size,
+                    path_lower: if need_path {
+                        Some(path.to_lowercase())
+                    } else {
+                        None
+                    },
+                });
+                let key = (dt, cam);
                 match &cur_key {
                     Some(k) if *k == key => cur_ids.push(id),
                     _ => {
@@ -732,95 +849,35 @@ impl Database {
             }
         }
 
-        // 3. Merge overlapping stem & EXIF groups via Union-Find
+        // Merge overlapping stem & EXIF groups via Union-Find
         let mut parent: HashMap<i64, i64> = by_id.keys().map(|&id| (id, id)).collect();
-        let mut has_stem_edge: HashMap<i64, bool> = HashMap::new();
-        let mut has_exif_edge: HashMap<i64, bool> = HashMap::new();
+        let mut has_stem_edge: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let mut has_exif_edge: std::collections::HashSet<i64> = std::collections::HashSet::new();
 
         for group in &stem_groups {
             let first = group[0];
             for &id in group {
                 uf_union(&mut parent, first, id);
-                has_stem_edge.insert(id, true);
+                has_stem_edge.insert(id);
             }
         }
         for group in &exif_groups {
             let first = group[0];
             for &id in group {
                 uf_union(&mut parent, first, id);
-                has_exif_edge.insert(id, true);
+                has_exif_edge.insert(id);
             }
         }
+        drop(stem_groups);
+        drop(exif_groups);
 
         let mut components: HashMap<i64, Vec<i64>> = HashMap::new();
         for &id in by_id.keys() {
             let root = uf_find(&mut parent, id);
             components.entry(root).or_default().push(id);
         }
+        drop(parent);
 
-        // 4. Keep only components containing >= 2 DISTINCT canonical formats (e.g. JPG + CR2, JPG + PSD)
-        let mut all_groups: Vec<FormatDuplicateGroup> = Vec::new();
-        for (_, ids) in components {
-            if ids.len() < 2 {
-                continue;
-            }
-            let mut files: Vec<PhotoRecord> = ids
-                .iter()
-                .filter_map(|id| by_id.get(id).cloned())
-                .collect();
-
-            let formats_set: BTreeSet<String> = files
-                .iter()
-                .map(|f| f.format_label.clone())
-                .collect();
-
-            // Must span at least 2 different formats to be a Format Duplicate
-            if formats_set.len() < 2 {
-                continue;
-            }
-
-            files.sort_by(|a, b| a.format_label.cmp(&b.format_label).then_with(|| a.path.cmp(&b.path)));
-
-            let stem_matched = ids.iter().any(|id| has_stem_edge.contains_key(id));
-            let exif_matched = ids.iter().any(|id| has_exif_edge.contains_key(id));
-            let match_reason = match (stem_matched, exif_matched) {
-                (true, true) => "stem_and_exif",
-                (true, false) => "same_folder_stem",
-                (false, true) => "exif_match",
-                (false, false) => "same_folder_stem",
-            }
-            .to_string();
-
-            let formats: Vec<String> = formats_set.into_iter().collect();
-            let format_pair = formats.join(" + ");
-            let categories: Vec<String> = files
-                .iter()
-                .map(|f| f.format_category.as_str().to_string())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let total_size: u64 = files.iter().map(|f| f.size).sum();
-            let file_count = files.len();
-            let group_id = format!("fmt-{}", files[0].id);
-
-            all_groups.push(FormatDuplicateGroup {
-                group_id,
-                match_reason,
-                formats,
-                format_pair,
-                categories,
-                total_size,
-                file_count,
-                files,
-            });
-        }
-
-        // 5. Apply filters
-        let path_needle = filter
-            .path_contains
-            .as_ref()
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty());
         let fmt_needle = filter
             .format_filter
             .as_ref()
@@ -832,54 +889,158 @@ impl Database {
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
 
-        all_groups.retain(|g| {
-            if let Some(ref needle) = path_needle {
-                if !g
-                    .files
-                    .iter()
-                    .any(|f| f.path.to_lowercase().contains(needle))
-                {
-                    return false;
+        struct LiteGroup {
+            ids: Vec<i64>,
+            min_id: i64,
+            match_reason: &'static str,
+            formats: Vec<String>,
+            format_pair: String,
+            categories: Vec<String>,
+            total_size: u64,
+        }
+
+        let mut matching: Vec<LiteGroup> = Vec::new();
+        for (_, mut ids) in components {
+            if ids.len() < 2 {
+                continue;
+            }
+            let mut formats_set: BTreeSet<String> = BTreeSet::new();
+            let mut cats_set: BTreeSet<String> = BTreeSet::new();
+            let mut total_size = 0u64;
+            let mut path_ok = path_needle.is_none();
+
+            for &id in &ids {
+                if let Some(node) = by_id.get(&id) {
+                    formats_set.insert(node.format_label.clone());
+                    cats_set.insert(node.format_category.as_str().to_string());
+                    total_size += node.size;
+                    if !path_ok {
+                        if let (Some(ref needle), Some(ref pl)) = (&path_needle, &node.path_lower) {
+                            if pl.contains(needle) {
+                                path_ok = true;
+                            }
+                        }
+                    }
                 }
             }
+            if formats_set.len() < 2 || !path_ok {
+                continue;
+            }
+
+            let stem_matched = ids.iter().any(|id| has_stem_edge.contains(id));
+            let exif_matched = ids.iter().any(|id| has_exif_edge.contains(id));
+            let match_reason = match (stem_matched, exif_matched) {
+                (true, true) => "stem_and_exif",
+                (true, false) => "same_folder_stem",
+                (false, true) => "exif_match",
+                (false, false) => "same_folder_stem",
+            };
+            if let Some(ref reason) = reason_needle {
+                if match_reason != *reason {
+                    continue;
+                }
+            }
+
+            let formats: Vec<String> = formats_set.into_iter().collect();
+            let format_pair = formats.join(" + ");
+            let categories: Vec<String> = cats_set.into_iter().collect();
+
             if let Some(ref needle) = fmt_needle {
-                let matches_pair = g.format_pair.to_uppercase().contains(needle);
+                let matches_pair = format_pair.to_uppercase().contains(needle);
                 let matches_cat = match needle.as_str() {
                     "JPG+RAW" | "RAW" => {
-                        g.categories.iter().any(|c| c == "raw")
-                            && (needle == "RAW" || g.formats.iter().any(|f| f == "JPG"))
+                        categories.iter().any(|c| c == "raw")
+                            && (needle == "RAW" || formats.iter().any(|f| f == "JPG"))
                     }
                     "JPG+PSD" | "PSD" => {
-                        g.categories.iter().any(|c| c == "project")
-                            && (needle == "PSD" || g.formats.iter().any(|f| f == "JPG"))
+                        categories.iter().any(|c| c == "project")
+                            && (needle == "PSD" || formats.iter().any(|f| f == "JPG"))
                     }
                     _ => false,
                 };
                 if !matches_pair && !matches_cat {
-                    return false;
+                    continue;
                 }
             }
-            if let Some(ref reason) = reason_needle {
-                if g.match_reason != *reason {
-                    return false;
-                }
-            }
-            true
-        });
 
-        all_groups.sort_by(|a, b| {
-            b.total_size
-                .cmp(&a.total_size)
-                .then_with(|| a.files[0].path.cmp(&b.files[0].path))
-        });
+            ids.sort_unstable();
+            let min_id = ids[0];
+            matching.push(LiteGroup {
+                ids,
+                min_id,
+                match_reason,
+                formats,
+                format_pair,
+                categories,
+                total_size,
+            });
+        }
+        drop(by_id);
+        drop(has_stem_edge);
+        drop(has_exif_edge);
 
-        let total_groups = all_groups.len();
-        let total_files: usize = all_groups.iter().map(|g| g.file_count).sum();
-        let total_size: u64 = all_groups.iter().map(|g| g.total_size).sum();
+        let total_groups = matching.len();
+        let total_files: usize = matching.iter().map(|g| g.ids.len()).sum();
+        let total_size: u64 = matching.iter().map(|g| g.total_size).sum();
 
         let offset = filter.offset.unwrap_or(0);
         let limit = filter.limit.unwrap_or(100);
-        let groups = all_groups.into_iter().skip(offset).take(limit).collect();
+        if limit == 0 || matching.is_empty() {
+            return Ok(FormatDupPage {
+                total_groups,
+                total_files,
+                total_size,
+                groups: Vec::new(),
+            });
+        }
+
+        matching.sort_by(|a, b| {
+            b.total_size
+                .cmp(&a.total_size)
+                .then_with(|| a.min_id.cmp(&b.min_id))
+        });
+
+        let page_slice: Vec<LiteGroup> = matching.into_iter().skip(offset).take(limit).collect();
+
+        // Hydrate full PhotoRecord rows ONLY for the groups on this page
+        let mut id_stmt = self.conn.prepare(
+            "SELECT id, path, dir_path, file_name, stem, extension, format_category,
+                    file_size, modified_time, width, height, date_taken, year_taken,
+                    camera_make, camera_model, lens_model, iso, aperture,
+                    shutter_speed, focal_length_mm, gps_lat, gps_lon
+             FROM images
+             WHERE id = ?1",
+        )?;
+
+        let mut groups = Vec::with_capacity(page_slice.len());
+        for lg in page_slice {
+            let mut files = Vec::with_capacity(lg.ids.len());
+            for id in lg.ids {
+                if let Ok(rec) = id_stmt.query_row(params![id], photo_record_from_row) {
+                    files.push(rec);
+                }
+            }
+            if files.len() < 2 {
+                continue;
+            }
+            files.sort_by(|a, b| {
+                a.format_label
+                    .cmp(&b.format_label)
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            let file_count = files.len();
+            let group_id = format!("fmt-{}", files[0].id);
+            groups.push(FormatDuplicateGroup {
+                group_id,
+                match_reason: lg.match_reason.to_string(),
+                formats: lg.formats,
+                format_pair: lg.format_pair,
+                categories: lg.categories,
+                total_size: lg.total_size,
+                file_count,
+                files,
+            });
+        }
 
         Ok(FormatDupPage {
             total_groups,

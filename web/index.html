@@ -80,6 +80,154 @@
     color: var(--muted);
     font-size: 12px;
   }
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .sys-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--surface-raised);
+    border: 1px solid var(--border);
+    color: var(--text-soft);
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .sys-pill strong { color: var(--text); }
+  .pulse-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+    display: inline-block;
+  }
+  .pulse-dot.active {
+    background: var(--accent);
+    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.7);
+    animation: pulse-ring 1.5s infinite;
+  }
+  @keyframes pulse-ring {
+    0% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.65); }
+    70% { box-shadow: 0 0 0 7px rgba(56, 189, 248, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); }
+  }
+
+  /* System Resource Monitor Grid */
+  .resource-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 14px;
+  }
+  .res-box {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+  }
+  .res-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .res-val {
+    font-size: 20px;
+    font-weight: 700;
+    color: var(--text);
+    margin: 4px 0 6px;
+  }
+  .meter-track {
+    height: 6px;
+    background: var(--surface-raised);
+    border-radius: 999px;
+    overflow: hidden;
+    margin-bottom: 6px;
+  }
+  .meter-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--green);
+    transition: width 0.35s ease, background 0.35s ease;
+  }
+  .meter-fill.warn { background: var(--amber); }
+  .meter-fill.crit { background: var(--red); }
+  .res-sub {
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  /* 4-Step Pipeline Stepper */
+  .stepper {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    margin: 10px 0 12px;
+  }
+  @media (max-width: 720px) {
+    .stepper { grid-template-columns: repeat(2, 1fr); }
+  }
+  .step-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 7px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .step-num {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: var(--surface-raised);
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+  .step-item.active {
+    border-color: var(--accent);
+    background: rgba(56, 189, 248, 0.10);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .step-item.active .step-num {
+    background: var(--accent);
+    color: #082f49;
+  }
+  .step-item.done {
+    border-color: rgba(34, 197, 94, 0.35);
+    color: var(--green);
+  }
+  .step-item.done .step-num {
+    background: var(--green-bg);
+    color: var(--green);
+  }
+  .current-path-bar {
+    margin-top: 10px;
+    padding: 7px 10px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    color: var(--accent);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
   .tabs {
     display: flex;
@@ -451,7 +599,12 @@
     <h1 class="brand-title">Synology Photo Catalog</h1>
     <span class="ro-pill"><span class="ro-dot"></span>READ-ONLY — Never modifies or deletes files</span>
   </div>
-  <div id="headerVersion" class="version-tag">Connecting…</div>
+  <div class="topbar-right">
+    <span class="sys-pill" id="topStatusPill"><span id="topStatusDot" class="pulse-dot"></span><strong id="topStatusText">Idle</strong></span>
+    <span class="sys-pill" id="topCpuPill">CPU: <strong>—</strong></span>
+    <span class="sys-pill" id="topRamPill">RAM: <strong>—</strong></span>
+    <div id="headerVersion" class="version-tag">Connecting…</div>
+  </div>
 </header>
 
 <nav class="tabs">
@@ -506,13 +659,23 @@
 
       <div class="progress-card" id="scanStatusBox">
         <div class="progress-top">
-          <strong id="scanPhaseLabel">Ready to scan</strong>
+          <div style="display:flex; align-items:center; gap:8px;">
+            <span id="scanLiveDot" class="pulse-dot"></span>
+            <strong id="scanPhaseLabel">Ready to scan</strong>
+          </div>
           <span id="scanSubLabel" class="file-meta">Idle</span>
+        </div>
+        <div class="stepper" id="scanStepper">
+          <div class="step-item" data-step="1"><span class="step-num">1</span><span>Load Index</span></div>
+          <div class="step-item" data-step="2"><span class="step-num">2</span><span>Scan &amp; Read EXIF</span></div>
+          <div class="step-item" data-step="3"><span class="step-num">3</span><span>Clean Stale Rows</span></div>
+          <div class="step-item" data-step="4"><span class="step-num">4</span><span>Verify Duplicates</span></div>
         </div>
         <div class="progress-track">
           <div id="scanProgressBar" class="progress-fill"></div>
         </div>
         <div class="progress-metrics" id="scanMetrics"></div>
+        <div id="scanCurrentPath" class="current-path-bar" style="display:none;"></div>
         <div id="scanErrorBox" class="alert-error" style="display:none;"></div>
       </div>
 
@@ -525,6 +688,41 @@
           <div class="field-help">Leave empty to use your configured NAS folders above. Separate multiple paths with commas.</div>
         </div>
       </details>
+    </div>
+
+    <div class="panel">
+      <div class="panel-header" style="margin-bottom:10px;">
+        <div>
+          <h2>Live NAS &amp; Process Resources</h2>
+          <p class="panel-desc">Updated every 2 seconds directly from Linux <span class="mono">/proc</span> (zero database overhead).</p>
+        </div>
+        <span id="sysPlatformBadge" class="file-meta"></span>
+      </div>
+      <div class="resource-grid">
+        <div class="res-box">
+          <div class="res-top"><span>App CPU Usage</span><span id="resCores">—</span></div>
+          <div class="res-val" id="resAppCpu">—</div>
+          <div class="meter-track"><div id="barAppCpu" class="meter-fill"></div></div>
+          <div class="res-sub" id="resSysCpu">NAS Total CPU: —</div>
+        </div>
+        <div class="res-box">
+          <div class="res-top"><span>App Memory (RSS)</span><span id="resAppPeak">Peak: —</span></div>
+          <div class="res-val" id="resAppRam">—</div>
+          <div class="meter-track"><div id="barAppRam" class="meter-fill"></div></div>
+          <div class="res-sub">Bounded pipeline &amp; compact hash index</div>
+        </div>
+        <div class="res-box">
+          <div class="res-top"><span>NAS System RAM</span><span id="resNasRamPct">—</span></div>
+          <div class="res-val" id="resNasRam">—</div>
+          <div class="meter-track"><div id="barNasRam" class="meter-fill"></div></div>
+          <div class="res-sub" id="resLoadAvg">Load Avg (1m): —</div>
+        </div>
+        <div class="res-box">
+          <div class="res-top"><span>SQLite Catalog DB</span><span id="resJournalMode">WAL</span></div>
+          <div class="res-val" id="resDbSize">—</div>
+          <div class="res-sub" id="resWalSize">WAL Journal: —</div>
+        </div>
+      </div>
     </div>
 
     <div class="two-col">
@@ -812,12 +1010,109 @@ function fillBucketTable(id, rows) {
   ).join('') || '<tr><td colspan="3" class="file-meta">Run a scan to populate</td></tr>';
 }
 
+function fmtDuration(secs) {
+  if (!secs || secs < 0) return '0s';
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`;
+  if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`;
+  return `${s}s`;
+}
+
+function setMeter(id, pct) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const clamped = Math.max(0, Math.min(100, pct || 0));
+  el.style.width = clamped.toFixed(1) + '%';
+  el.classList.remove('warn', 'crit');
+  if (clamped >= 80) el.classList.add('crit');
+  else if (clamped >= 60) el.classList.add('warn');
+}
+
+async function loadSystemMetrics() {
+  try {
+    const res = await fetch('/api/system');
+    const m = await res.json();
+
+    document.getElementById('sysPlatformBadge').textContent = `${m.platform} · ${m.cpu_cores} cores`;
+    document.getElementById('resCores').textContent = `${m.cpu_cores} cores`;
+
+    const appCpuTxt = m.app_cpu_pct !== null && m.app_cpu_pct !== undefined ? `${m.app_cpu_pct.toFixed(1)}%` : 'N/A';
+    const sysCpuTxt = m.system_cpu_pct !== null && m.system_cpu_pct !== undefined ? `${m.system_cpu_pct.toFixed(1)}%` : 'N/A';
+    document.getElementById('resAppCpu').textContent = appCpuTxt;
+    document.getElementById('resSysCpu').textContent = `NAS Total CPU: ${sysCpuTxt}`;
+    setMeter('barAppCpu', m.app_cpu_pct || 0);
+
+    const appRamTxt = m.app_rss_bytes ? fmtBytes(m.app_rss_bytes) : 'N/A';
+    document.getElementById('resAppRam').textContent = appRamTxt;
+    document.getElementById('resAppPeak').textContent = m.app_peak_rss_bytes ? `Peak: ${fmtBytes(m.app_peak_rss_bytes)}` : 'Peak: —';
+    const appRamPct = (m.app_rss_bytes && m.system_mem_total_bytes)
+      ? (m.app_rss_bytes * 100 / m.system_mem_total_bytes)
+      : 0;
+    setMeter('barAppRam', appRamPct);
+
+    if (m.system_mem_total_bytes && m.system_mem_used_bytes !== null) {
+      document.getElementById('resNasRam').textContent = `${fmtBytes(m.system_mem_used_bytes)} / ${fmtBytes(m.system_mem_total_bytes)}`;
+      document.getElementById('resNasRamPct').textContent = m.system_mem_used_pct !== null ? `${m.system_mem_used_pct.toFixed(1)}%` : '—';
+      setMeter('barNasRam', m.system_mem_used_pct || 0);
+      document.getElementById('topRamPill').innerHTML = `NAS RAM: <strong>${m.system_mem_used_pct.toFixed(0)}%</strong> (App ${appRamTxt})`;
+    } else {
+      document.getElementById('resNasRam').textContent = 'Linux /proc only';
+      document.getElementById('resNasRamPct').textContent = '—';
+      document.getElementById('topRamPill').innerHTML = `DB: <strong>${fmtBytes(m.db_size_bytes)}</strong>`;
+    }
+
+    document.getElementById('topCpuPill').innerHTML = m.app_cpu_pct !== null && m.app_cpu_pct !== undefined
+      ? `CPU: <strong>${m.app_cpu_pct.toFixed(1)}%</strong> (NAS ${sysCpuTxt})`
+      : `Cores: <strong>${m.cpu_cores}</strong>`;
+
+    document.getElementById('resLoadAvg').textContent = m.load_avg_1m !== null && m.load_avg_1m !== undefined
+      ? `Load Avg (1m): ${m.load_avg_1m.toFixed(2)}`
+      : 'Load Avg (1m): —';
+
+    document.getElementById('resJournalMode').textContent = m.journal_mode || 'WAL';
+    document.getElementById('resDbSize').textContent = fmtBytes(m.db_size_bytes);
+    document.getElementById('resWalSize').textContent = `WAL Journal: ${fmtBytes(m.wal_size_bytes)}`;
+  } catch (_) {}
+}
+
 async function loadScanStatus() {
   const res = await fetch('/api/scans/current');
   const st = await res.json();
 
   document.getElementById('scanPhaseLabel').textContent = friendlyPhase(st.phase);
-  document.getElementById('scanSubLabel').textContent = st.running ? 'Scanning in background…' : (st.scan_id ? `Scan #${st.scan_id}` : 'No scan run yet');
+  const timing = st.elapsed_secs ? ` · ${fmtDuration(st.elapsed_secs)}` : '';
+  const rate = st.running && st.files_per_sec > 0 ? ` · ${st.files_per_sec.toFixed(1)} files/s` : '';
+  document.getElementById('scanSubLabel').textContent = st.running
+    ? `Scan #${st.scan_id || '…'} running${timing}${rate}`
+    : (st.scan_id ? `Scan #${st.scan_id}${timing}` : 'No scan run yet');
+
+  // Top header & card live pulsing dots
+  const dot = document.getElementById('scanLiveDot');
+  const topDot = document.getElementById('topStatusDot');
+  const topTxt = document.getElementById('topStatusText');
+  if (st.running) {
+    dot.classList.add('active');
+    topDot.classList.add('active');
+    topTxt.textContent = `Scanning (${st.files_discovered.toLocaleString()} found)`;
+  } else {
+    dot.classList.remove('active');
+    topDot.classList.remove('active');
+    topTxt.textContent = st.phase === 'completed' ? 'Scan Complete' : 'Idle';
+  }
+
+  // Update 4-step pipeline stepper
+  const step = st.phase_step || 0;
+  document.querySelectorAll('#scanStepper .step-item').forEach(el => {
+    const n = Number(el.dataset.step);
+    el.classList.remove('active', 'done');
+    if (st.phase === 'completed' || step > n) {
+      el.classList.add('done');
+    } else if (st.running && step === n) {
+      el.classList.add('active');
+    }
+  });
 
   const btnStart = document.getElementById('btnStartScan');
   const btnCancel = document.getElementById('btnCancelScan');
@@ -846,6 +1141,14 @@ async function loadScanStatus() {
     ${st.errors ? `<span style="color:var(--red)">Read Errors: <strong>${st.errors.toLocaleString()}</strong></span>` : ''}
   `;
 
+  const pathEl = document.getElementById('scanCurrentPath');
+  if (st.running && st.current_path) {
+    pathEl.textContent = `Processing: ${st.current_path}`;
+    pathEl.style.display = 'block';
+  } else {
+    pathEl.style.display = 'none';
+  }
+
   const errBox = document.getElementById('scanErrorBox');
   if (st.last_error) {
     errBox.textContent = st.last_error;
@@ -854,7 +1157,7 @@ async function loadScanStatus() {
     errBox.style.display = 'none';
   }
 
-  // Refresh stats & history right when a scan finishes
+  // Refresh stats & history right when a scan finishes (never during every 2s poll!)
   if (state.wasRunning && !st.running) {
     await Promise.all([loadStats(), loadHistory()]);
   }
@@ -902,7 +1205,7 @@ document.getElementById('btnCancelScan').addEventListener('click', async () => {
   await loadScanStatus();
 });
 document.getElementById('btnRefreshAll').addEventListener('click', async () => {
-  await Promise.all([loadStats(), loadScanStatus(), loadHistory()]);
+  await Promise.all([loadStats(), loadScanStatus(), loadSystemMetrics(), loadHistory()]);
 });
 
 // Read-Only NAS Folder Browser
@@ -1189,10 +1492,10 @@ document.getElementById('catPrev').addEventListener('click', () => { state.catOf
 document.getElementById('catNext').addEventListener('click', () => { if (state.catOffset + PAGE_SIZE < state.catTotal) { state.catOffset += PAGE_SIZE; loadCatalog(); } });
 
 (async function init() {
-  await Promise.all([loadHealth(), loadStats(), loadScanStatus(), loadHistory()]);
+  await Promise.all([loadHealth(), loadStats(), loadScanStatus(), loadSystemMetrics(), loadHistory()]);
+  // Poll ONLY lightweight in-memory /proc & scan progress endpoints (zero SQLite load during scans!)
   setInterval(async () => {
-    const running = await loadScanStatus();
-    if (running) await loadStats();
+    await Promise.all([loadScanStatus(), loadSystemMetrics()]);
   }, 2000);
 })();
 </script>
