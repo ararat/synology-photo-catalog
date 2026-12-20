@@ -1,6 +1,8 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Synology Photo Catalog Logo" width="640"/>
+  <img src="assets/logo.png" alt="Synology Photo Catalog Logo" width="180"/>
 </p>
+
+<h1 align="center">Synology Photo Catalog</h1>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-1.75%2B-orange?logo=rust" alt="Rust"/>
