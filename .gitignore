@@ -28,4 +28,3 @@ catalog.jsonl
 .vscode/
 .idea/
 .claude/
-tests/fixtures/real/

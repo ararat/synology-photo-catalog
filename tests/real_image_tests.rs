@@ -12,8 +12,9 @@
 //! is byte-for-byte identical to the copy that stays, and no file content is ever
 //! lost or overwritten.
 //!
-//! The samples are not committed. Without them every test here prints a notice and
-//! passes; set `REQUIRE_REAL_FIXTURES=1` to make missing samples a failure.
+//! The samples are committed in `tests/fixtures/real/` (sources in `SOURCES.md`). If
+//! they are missing, every test here prints a notice and passes; set
+//! `REQUIRE_REAL_FIXTURES=1` to make missing samples a failure.
 
 use std::collections::BTreeMap;
 use std::fs;

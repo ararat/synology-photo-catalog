@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Download the CC0 / public-domain camera files used by tests/real_image_tests.rs.
-# Files land in tests/fixtures/real/ (gitignored) and are checked against pinned SHA-256s.
+# Files live in tests/fixtures/real/ (committed); this verifies them against pinned SHA-256s
+# and re-downloads any that are missing.
 #   RAW  : raw.pixls.us   (CC0 1.0)  https://raw.pixls.us/
 #   JPEG : Wikimedia Commons, Category:CC-Zero (CC0 1.0)
 set -euo pipefail

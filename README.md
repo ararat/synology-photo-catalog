@@ -117,9 +117,8 @@ dist/PhotoCatalog-0.1.x-apollolake.spk
 ## Testing
 
 ```bash
-cargo test                                  # everything
-tests/fixtures/fetch-real-samples.sh        # once: ~45 MB of CC0 camera files (gitignored)
-REQUIRE_REAL_FIXTURES=1 cargo test --test real_image_tests
+cargo test                                  # everything, including the real-image tests
+tests/fixtures/fetch-real-samples.sh        # optional: re-verify (or re-download) the samples by checksum
 ```
 
 | Suite | What it covers |
@@ -139,7 +138,7 @@ REQUIRE_REAL_FIXTURES=1 cargo test --test real_image_tests
 - **Crash recovery:** an interrupted cross-volume copy (partial file is cleaned up, source kept) and a finished-but-unjournaled rename.
 - **Real metadata:** EXIF dates and camera read from every sample, a thumbnail for every JPEG and RAW, orientation applied, damaged files (truncated, zeroed, garbage, empty) fail without a panic, and the sort plan files each photo under its EXIF year.
 
-Without the samples these tests print a notice and pass. Set `REQUIRE_REAL_FIXTURES=1` (e.g. in CI) to make that a failure.
+The samples (about 45 MB) are committed under `tests/fixtures/real/` and listed with their sources in `SOURCES.md`. If they are missing, the tests print a notice and pass; set `REQUIRE_REAL_FIXTURES=1` to make that a failure.
 
 ---
 
