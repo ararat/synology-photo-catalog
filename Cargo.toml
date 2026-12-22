@@ -2,7 +2,7 @@
 name = "synology-photo-catalog"
 version = "0.1.0"
 edition = "2021"
-description = "Read-only Synology NAS photo catalog, exact duplicate finder, and cross-format duplicate finder with Web UI and REST API"
+description = "Synology NAS photo organiser: catalog, duplicate finder with byte-for-byte verification, rule/EXIF/AI photo sorting and incoming-folder watcher, with Web UI and REST API"
 
 [dependencies]
 # CLI
@@ -26,6 +26,16 @@ rusqlite = { version = "0.30", features = ["bundled"] }
 
 # Lightweight embedded HTTP server for Web UI & REST API (low RAM on DS418play)
 tiny_http = "0.12"
+
+# Thumbnails for visual comparison (decoding only on demand, one at a time)
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "tiff", "bmp"] }
+
+# OpenAI-compatible vision endpoint client for AI content labeling
+ureq = { version = "2", features = ["json"] }
+base64 = "0.22"
+
+# renameat2(RENAME_NOREPLACE), inotify, geteuid
+libc = "0.2"
 
 # Serialization & error handling
 serde = { version = "1", features = ["derive"] }

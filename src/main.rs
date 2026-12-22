@@ -15,7 +15,7 @@ use synology_photo_catalog::server::{run_server, AppState};
 #[command(
     name = "synology-photo-catalog",
     version,
-    about = "Read-only Synology NAS photo catalog, exact duplicate & cross-format duplicate analyzer"
+    about = "Synology NAS photo organiser: catalog, duplicate cleanup and photo sorting"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -24,7 +24,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Start the embedded Web UI & read-only REST API server
+    /// Start the embedded Web UI & REST API server (plus the incoming folder watcher)
     Serve {
         /// Address and port to bind (e.g. 0.0.0.0:8080)
         #[arg(short, long, default_value = "0.0.0.0:8080")]
@@ -49,6 +49,11 @@ enum Commands {
         /// Include 0-byte image files
         #[arg(long, default_value = "false")]
         include_empty: bool,
+
+        /// Access key required by the Web UI and API. Prefer the
+        /// PHOTO_CATALOG_ACCESS_KEY environment variable (not visible in `ps`).
+        #[arg(long)]
+        access_key: Option<String>,
     },
 
     /// Run a one-shot read-only incremental scan from the CLI
@@ -120,6 +125,7 @@ fn main() -> Result<()> {
             io_threads,
             follow_symlinks,
             include_empty,
+            access_key,
         } => {
             // Ensure DB is initialized on startup
             let _ = Database::open(&database)?;
@@ -131,7 +137,9 @@ fn main() -> Result<()> {
                 follow_symlinks,
                 !include_empty,
             );
-            let state = Arc::new(AppState::new(database, scan_manager));
+            let key = access_key.or_else(|| std::env::var("PHOTO_CATALOG_ACCESS_KEY").ok());
+            let state = Arc::new(AppState::new(database, scan_manager).with_access_key(key));
+            state.start_background();
             run_server(&bind, state)?;
         }
 
@@ -149,6 +157,7 @@ fn main() -> Result<()> {
                 follow_symlinks,
                 skip_empty: !include_empty,
                 batch_size: 500,
+                exclude_dirs: Vec::new(),
             };
             let status = Arc::new(Mutex::new(ScanStatusSnapshot::default()));
             let cancel = Arc::new(AtomicBool::new(false));

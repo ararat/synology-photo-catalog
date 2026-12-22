@@ -19,7 +19,7 @@ use xxhash_rust::xxh3::xxh3_128;
 use crate::database::{Database, IndexedPhoto};
 use crate::hasher::hash_file_streaming;
 use crate::metadata::inspect_file_header;
-use crate::scanner::{canonicalize_roots, stream_scan_directories, ScanEntry};
+use crate::scanner::{canonicalize_roots, stream_scan_directories_excluding, ScanEntry};
 
 /// Configuration for a single scan execution.
 #[derive(Debug, Clone)]
@@ -30,6 +30,8 @@ pub struct ScanConfig {
     pub follow_symlinks: bool,
     pub skip_empty: bool,
     pub batch_size: usize,
+    /// Folders never scanned (duplicates folder, incoming drop folder).
+    pub exclude_dirs: Vec<PathBuf>,
 }
 
 impl ScanConfig {
@@ -41,6 +43,7 @@ impl ScanConfig {
             follow_symlinks: false,
             skip_empty: true,
             batch_size: 500,
+            exclude_dirs: Vec::new(),
         }
     }
 }
@@ -133,6 +136,7 @@ pub struct ScanManager {
     status: Arc<Mutex<ScanStatusSnapshot>>,
     live: Arc<LiveScanCounters>,
     cancel_flag: Arc<AtomicBool>,
+    exclude_dirs: Mutex<Vec<PathBuf>>,
 }
 
 impl ScanManager {
@@ -152,6 +156,33 @@ impl ScanManager {
             status: Arc::new(Mutex::new(ScanStatusSnapshot::default())),
             live: Arc::new(LiveScanCounters::default()),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            exclude_dirs: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Folders the next scans must skip (kept in step with the settings).
+    pub fn set_exclude_dirs(&self, dirs: Vec<PathBuf>) {
+        *self.exclude_dirs.lock().unwrap() = dirs;
+    }
+
+    pub fn exclude_dirs(&self) -> Vec<PathBuf> {
+        self.exclude_dirs.lock().unwrap().clone()
+    }
+
+    pub fn io_threads(&self) -> usize {
+        self.io_threads
+    }
+
+    /// Scan config for running a scan inside another job (which already holds the work lock).
+    pub fn config_for(&self, roots: Vec<PathBuf>) -> ScanConfig {
+        ScanConfig {
+            db_path: self.db_path.clone(),
+            roots,
+            io_threads: self.io_threads,
+            follow_symlinks: self.follow_symlinks,
+            skip_empty: self.skip_empty,
+            batch_size: 500,
+            exclude_dirs: self.exclude_dirs(),
         }
     }
 
@@ -211,6 +242,17 @@ impl ScanManager {
         // Validate roots upfront before spawning
         let _ = canonicalize_roots(&roots)?;
 
+        // Only one heavy disk task at a time (sort, verify, moves, incoming batch, ...).
+        let work_guard = match crate::jobs::try_acquire_work("scan") {
+            Ok(g) => g,
+            Err(other) => {
+                if other == "scan" {
+                    return Ok(false);
+                }
+                anyhow::bail!("Busy: {} is running", other);
+            }
+        };
+
         self.live.reset();
         {
             let mut guard = self.status.lock().unwrap();
@@ -236,6 +278,7 @@ impl ScanManager {
             follow_symlinks: self.follow_symlinks,
             skip_empty: self.skip_empty,
             batch_size: 500,
+            exclude_dirs: self.exclude_dirs(),
         };
 
         let status_arc = Arc::clone(&self.status);
@@ -243,6 +286,7 @@ impl ScanManager {
         let cancel_arc = Arc::clone(&self.cancel_flag);
 
         thread::spawn(move || {
+            let _work_guard = work_guard;
             if let Err(err) = run_scan_with_live(&config, &status_arc, &live_arc, &cancel_arc) {
                 let mut guard = status_arc.lock().unwrap();
                 guard.running = false;
@@ -314,12 +358,14 @@ fn run_scan_with_live(
 
     // Scanner thread
     let scanner_roots = canon_roots.clone();
+    let scanner_excludes = config.exclude_dirs.clone();
     let follow_symlinks = config.follow_symlinks;
     let skip_empty = config.skip_empty;
     let scanner_cancel = Arc::clone(cancel);
     let scanner_handle = thread::spawn(move || {
-        stream_scan_directories(
+        stream_scan_directories_excluding(
             &scanner_roots,
+            &scanner_excludes,
             follow_symlinks,
             skip_empty,
             &scanner_cancel,

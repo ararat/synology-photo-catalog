@@ -62,6 +62,7 @@ fn run_sync_scan(db_path: &Path, roots: Vec<PathBuf>) -> ScanStatusSnapshot {
         follow_symlinks: false,
         skip_empty: true,
         batch_size: 500,
+        exclude_dirs: Vec::new(),
     };
     let status = Arc::new(Mutex::new(ScanStatusSnapshot::default()));
     let cancel = Arc::new(AtomicBool::new(false));
@@ -254,11 +255,11 @@ fn test_http_api_read_only_and_exports() {
     // 1. Embedded Web UI at /
     let ui_resp = http_get("/");
     assert!(ui_resp.contains("200 OK"));
-    assert!(ui_resp.contains("READ-ONLY"));
+    assert!(ui_resp.contains("Never deletes"));
 
     // 2. Health endpoint
     let health_resp = http_get("/api/health");
-    assert!(health_resp.contains("\"read_only\":true"));
+    assert!(health_resp.contains("\"status\":\"ok\""));
 
     // 3. Exact duplicates API
     let exact_resp = http_get("/api/duplicates/exact");

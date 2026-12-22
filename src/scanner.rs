@@ -71,7 +71,7 @@ pub fn canonicalize_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
             }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 anyhow::bail!(
-                    "Permission denied accessing {}. Ensure the PhotoCatalog service account has Read-Only access.",
+                    "Permission denied accessing {}. Ensure the PhotoCatalog package can read this shared folder.",
                     root.display()
                 );
             }
@@ -85,7 +85,7 @@ pub fn canonicalize_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
         if let Err(e) = fs::read_dir(root) {
             if e.kind() == std::io::ErrorKind::PermissionDenied {
                 anyhow::bail!(
-                    "Permission denied reading directory {}. Ensure the PhotoCatalog service account has Read-Only access.",
+                    "Permission denied reading directory {}. Ensure the PhotoCatalog package can read this shared folder.",
                     root.display()
                 );
             }
@@ -118,7 +118,24 @@ pub fn stream_scan_directories(
     cancel: &AtomicBool,
     tx: &Sender<ScanEntry>,
 ) -> Result<WalkStats> {
+    stream_scan_directories_excluding(roots, &[], follow_symlinks, skip_empty, cancel, tx)
+}
+
+/// Like [`stream_scan_directories`] but never descends into `exclude` folders
+/// (the duplicates folder and the incoming drop folder).
+pub fn stream_scan_directories_excluding(
+    roots: &[PathBuf],
+    exclude: &[PathBuf],
+    follow_symlinks: bool,
+    skip_empty: bool,
+    cancel: &AtomicBool,
+    tx: &Sender<ScanEntry>,
+) -> Result<WalkStats> {
     let canon_roots = canonicalize_roots(roots)?;
+    let excluded: Vec<PathBuf> = exclude
+        .iter()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
     let mut stats = WalkStats::default();
     // Only track seen path hashes when following symlinks (otherwise non-overlapping roots guarantee uniqueness).
     let mut seen_hashes: Option<HashSet<u128>> = if follow_symlinks {
@@ -139,6 +156,12 @@ pub fn stream_scan_directories(
             .into_iter()
             .filter_entry(|entry| {
                 if entry.depth() > 0 && is_ignored_name(entry.file_name()) {
+                    return false;
+                }
+                if entry.depth() > 0
+                    && entry.file_type().is_dir()
+                    && excluded.iter().any(|x| entry.path() == x.as_path())
+                {
                     return false;
                 }
                 true

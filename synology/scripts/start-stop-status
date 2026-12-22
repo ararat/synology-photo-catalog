@@ -13,6 +13,7 @@ LOG_FILE="${VAR_DIR}/photo-catalog.log"
 BIND_ADDR="0.0.0.0:8088"
 IO_THREADS="2"
 SCAN_ROOTS="/volume1/photo"
+ACCESS_KEY=""
 
 if [ -f "${CONFIG_FILE}" ]; then
     . "${CONFIG_FILE}"
@@ -51,8 +52,16 @@ start_daemon() {
     done
     IFS="${OLD_IFS}"
 
-    # Run at low CPU priority so DSM & other NAS services stay responsive
-    nice -n 10 "${BIN}" "$@" >> "${LOG_FILE}" 2>&1 &
+    # The access key goes through the environment so it never shows up in `ps`.
+    export PHOTO_CATALOG_ACCESS_KEY="${ACCESS_KEY}"
+
+    # Low CPU priority and best-effort/low disk I/O priority so DSM, SMB and
+    # other NAS services stay responsive while scanning, verifying and sorting.
+    if command -v ionice >/dev/null 2>&1; then
+        nice -n 10 ionice -c 2 -n 7 "${BIN}" "$@" >> "${LOG_FILE}" 2>&1 &
+    else
+        nice -n 10 "${BIN}" "$@" >> "${LOG_FILE}" 2>&1 &
+    fi
 
     echo $! > "${PID_FILE}"
     sleep 1

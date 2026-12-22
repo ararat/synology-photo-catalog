@@ -118,10 +118,11 @@ cp -R "${SCRIPT_DIR}/conf" "${STAGE_DIR}/spk/conf"
 cp -R "${SCRIPT_DIR}/scripts" "${STAGE_DIR}/spk/scripts"
 cp -R "${SCRIPT_DIR}/WIZARD_UIFILES" "${STAGE_DIR}/spk/WIZARD_UIFILES"
 chmod 755 "${STAGE_DIR}/spk/scripts/"*
+cp "${SCRIPT_DIR}/PACKAGE_ICON.PNG" "${SCRIPT_DIR}/PACKAGE_ICON_256.PNG" "${STAGE_DIR}/spk/"
 
 # Assemble final .spk (standard uncompressed tar archive)
 OUT_SPK="${DIST_DIR}/PhotoCatalog-${PKG_SEMVER}-apollolake.spk"
-COPYFILE_DISABLE=1 tar -C "${STAGE_DIR}/spk" -cf "${OUT_SPK}" INFO conf scripts WIZARD_UIFILES package.tgz
+COPYFILE_DISABLE=1 tar -C "${STAGE_DIR}/spk" -cf "${OUT_SPK}" INFO PACKAGE_ICON.PNG PACKAGE_ICON_256.PNG conf scripts WIZARD_UIFILES package.tgz
 
 echo "Built Synology DSM 7 SPK: ${OUT_SPK} (version ${DSM_VERSION})"
 echo "Archive contents:"

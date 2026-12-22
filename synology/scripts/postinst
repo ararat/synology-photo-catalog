@@ -14,12 +14,23 @@ if command -v chattr >/dev/null 2>&1 && [ -d "${SYNOPKG_PKGVAR}" ]; then
 fi
 
 if [ ! -f "${CONFIG_FILE}" ] || [ -n "${wizard_share_name}" ]; then
-    cat > "${CONFIG_FILE}" <<EOF
-# PhotoCatalog configuration (Read-Only NAS Scanner)
-# DSM 7 data-share resource worker grants the "PhotoCatalog" account READ-ONLY access.
+    # Keep an existing access key if the wizard left it empty.
+    KEY="${wizard_access_key}"
+    if [ -z "${KEY}" ] && [ -f "${CONFIG_FILE}" ]; then
+        KEY=$( ACCESS_KEY=""; . "${CONFIG_FILE}"; printf '%s' "${ACCESS_KEY}" )
+    fi
+    # Escape characters that are special inside a double-quoted shell string.
+    KEY_ESC=$(printf '%s' "${KEY}" | sed 's/[\\"$`]/\\&/g')
+    umask 077
+    cat > "${CONFIG_FILE}" <<CFG
+# PhotoCatalog configuration
+# The package runs as root (sorting, duplicate moves, pausing Synology indexing).
+# Photos are never deleted; every move is journaled and can be undone in the Web UI.
 BIND_ADDR="0.0.0.0:${PORT}"
 IO_THREADS="${THREADS}"
 SCAN_ROOTS="${ROOT_PATH}"
-EOF
+ACCESS_KEY="${KEY_ESC}"
+CFG
+    chmod 600 "${CONFIG_FILE}"
 fi
 exit 0

@@ -1,10 +1,10 @@
 [
   {
-    "step_title": "Photo Catalog (Read-Only) Setup",
+    "step_title": "Photo Catalog Setup (upgrade)",
     "items": [
       {
         "type": "textfield",
-        "desc": "Enter the exact name of the Shared Folder containing your photos (for example: photo or Photos). DSM 7 will automatically grant the PhotoCatalog service account READ-ONLY access to this folder.",
+        "desc": "Enter the exact name of the Shared Folder containing your photos (for example: photo or Photos). The package runs as root so it can sort photos, move duplicates to a duplicates folder (never deleting them) and pause Synology indexing during the initial sort. Every move is journaled and can be undone.",
         "subitems": [
           {
             "key": "wizard_share_name",
@@ -49,6 +49,24 @@
               "regex": {
                 "expr": "/^[1-8]$/",
                 "errorText": "Enter a number between 1 and 8"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "type": "password",
+        "desc": "Access key for the Web UI and API (at least 8 characters). The app runs as root and can move files, so it is protected by this key. Enter your current key, or a new one.",
+        "subitems": [
+          {
+            "key": "wizard_access_key",
+            "desc": "Access key",
+            "defaultValue": "",
+            "validator": {
+              "allowBlank": false,
+              "regex": {
+                "expr": "/^.{8,}$/",
+                "errorText": "Use at least 8 characters"
               }
             }
           }

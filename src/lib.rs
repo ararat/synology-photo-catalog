@@ -1,17 +1,28 @@
-//! Read-only Synology NAS photo catalog, exact duplicate finder, and
-//! cross-format duplicate finder (`JPG + RAW`, `JPG + PSD`, etc.) with an
-//! embedded Web UI and REST API.
+//! Synology NAS photo organiser: catalog, exact & cross-format duplicate finder,
+//! byte-for-byte duplicate verification and cleanup, rule/template/AI based photo
+//! sorting (initial sort + incoming folder watcher) with an embedded Web UI and
+//! REST API.
 //!
-//! **Strictly read-only:** no module in this crate ever writes, renames, or
-//! deletes any user photo file. The only writes occur inside the local SQLite
-//! index database.
+//! **Never deletes photos.** Every move made by the app is journaled before it
+//! happens and can be undone; duplicates are moved into a single duplicates
+//! folder instead of being deleted; existing files are never overwritten.
 
 pub mod database;
+pub mod dedupe;
 pub mod engine;
 pub mod export;
 pub mod formats;
 pub mod hasher;
+pub mod indexing;
+pub mod jobs;
+pub mod journal;
 pub mod metadata;
 pub mod metrics;
+pub mod paths;
 pub mod scanner;
 pub mod server;
+pub mod settings;
+pub mod sorter;
+pub mod thumbs;
+pub mod vision;
+pub mod watcher;

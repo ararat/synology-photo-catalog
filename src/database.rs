@@ -6,7 +6,7 @@ use anyhow::Result;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use xxhash_rust::xxh3::xxh3_128;
 
@@ -280,9 +280,195 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_images_year ON images(year_taken);
             CREATE INDEX IF NOT EXISTS idx_images_camera ON images(camera_model);
             CREATE INDEX IF NOT EXISTS idx_images_category ON images(format_category);
+
+            -- Move journal: every file move is recorded BEFORE it happens so it can be undone.
+            CREATE TABLE IF NOT EXISTS runs (
+                id INTEGER PRIMARY KEY,
+                kind TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                finished_at INTEGER,
+                status TEXT NOT NULL,
+                moved INTEGER NOT NULL DEFAULT 0,
+                summary TEXT,
+                undone_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS moves (
+                id INTEGER PRIMARY KEY,
+                run_id INTEGER NOT NULL,
+                src TEXT NOT NULL,
+                dst TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                state TEXT NOT NULL,
+                note TEXT,
+                created_at INTEGER NOT NULL,
+                undone_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_moves_run ON moves(run_id, id);
+            CREATE INDEX IF NOT EXISTS idx_moves_state ON moves(state);
+
+            -- Current initial-sort plan (one row per photo under the sort sources).
+            CREATE TABLE IF NOT EXISTS sort_plan (
+                id INTEGER PRIMARY KEY,
+                path TEXT UNIQUE NOT NULL,
+                dest TEXT,
+                action TEXT NOT NULL,
+                rule TEXT,
+                date_source TEXT,
+                dup_of TEXT,
+                size INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'planned',
+                final_path TEXT,
+                note TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_sort_plan_action ON sort_plan(action, status);
+
+            -- Duplicate cleanup: one row per file in an exact-duplicate group.
+            CREATE TABLE IF NOT EXISTS dup_plan (
+                path TEXT PRIMARY KEY,
+                group_hash TEXT NOT NULL,
+                keep_path TEXT NOT NULL,
+                bucket TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                extension TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'UNVERIFIED',
+                bytes_checked INTEGER NOT NULL DEFAULT 0,
+                verified_at INTEGER,
+                verified_mtime INTEGER,
+                moved_to TEXT,
+                note TEXT,
+                classify_id INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_dup_plan_bucket ON dup_plan(bucket, status);
+            CREATE INDEX IF NOT EXISTS idx_dup_plan_group ON dup_plan(group_hash);
+            CREATE TABLE IF NOT EXISTS dup_keep_override (
+                group_hash TEXT PRIMARY KEY,
+                keep_path TEXT NOT NULL
+            );
+
+            -- AI (vision LLM) content labels.
+            CREATE TABLE IF NOT EXISTS ai_labels (
+                path TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                tags TEXT,
+                description TEXT,
+                model TEXT,
+                labeled_at INTEGER NOT NULL
+            );
             ",
         )?;
         Ok(())
+    }
+
+    /// Raw connection access for the sorter, cleanup and journal modules.
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    /// Keep the catalog in step after a file was moved inside the library.
+    pub fn relocate_path(&self, old: &str, new: &str, new_root: Option<&str>) -> Result<()> {
+        let np = Path::new(new);
+        let dir = np.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        let name = np.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let stem = crate::formats::normalized_stem(np);
+        // A stale row may already sit at the new path (e.g. from an older scan): drop it first.
+        self.conn.execute("DELETE FROM images WHERE path = ?1 AND path != ?2", params![new, old])?;
+        self.conn.execute(
+            "UPDATE images SET path = ?1, dir_path = ?2, file_name = ?3, stem = ?4,
+                    root_path = COALESCE(?5, root_path)
+             WHERE path = ?6",
+            params![new, dir, name, stem, new_root, old],
+        )?;
+        self.conn.execute("DELETE FROM ai_labels WHERE path = ?1 AND path != ?2", params![new, old])?;
+        self.conn.execute("UPDATE ai_labels SET path = ?1 WHERE path = ?2", params![new, old])?;
+        Ok(())
+    }
+
+    /// Remove a file from the catalog (used when it is moved to the duplicates folder,
+    /// which is never scanned, so it stops showing up as a duplicate).
+    pub fn forget_path(&self, path: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM images WHERE path = ?1", params![path])?;
+        Ok(())
+    }
+
+    /// Fetch one catalog record by exact path.
+    pub fn get_photo_by_path(&self, path: &str) -> Result<Option<PhotoRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, path, dir_path, file_name, stem, extension, format_category,
+                    file_size, modified_time, width, height, date_taken, year_taken,
+                    camera_make, camera_model, lens_model, iso, aperture,
+                    shutter_speed, focal_length_mm, gps_lat, gps_lon
+             FROM images WHERE path = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![path], photo_record_from_row)?;
+        Ok(match rows.next() {
+            Some(r) => Some(r?),
+            None => None,
+        })
+    }
+
+    /// EXIF orientation for thumbnail rotation.
+    pub fn get_orientation(&self, path: &str) -> Option<u32> {
+        self.conn
+            .query_row("SELECT orientation FROM images WHERE path = ?1", params![path], |r| {
+                r.get::<_, Option<i64>>(0)
+            })
+            .ok()
+            .flatten()
+            .map(|v| v as u32)
+    }
+
+    /// Index (or re-index) specific files with a full hash, e.g. after an undo or for
+    /// files that arrive in the incoming folder.
+    pub fn index_files_now(&mut self, files: &[(PathBuf, PathBuf)]) -> Result<usize> {
+        let mut rows = Vec::new();
+        for (path, root) in files {
+            let meta = match std::fs::symlink_metadata(path) {
+                Ok(m) if m.is_file() => m,
+                _ => continue,
+            };
+            let (extension, format_category) = match crate::formats::classify_path(path) {
+                Some(x) => x,
+                None => continue,
+            };
+            let insp = match crate::metadata::inspect_file_header(path, meta.len()) {
+                Ok(i) => i,
+                Err(_) => continue,
+            };
+            let full = match insp.full_hash {
+                Some(h) => Some(h),
+                None => crate::hasher::hash_file_streaming(path).ok(),
+            };
+            let entry = ScanEntry {
+                path: path.clone(),
+                root_path: root.clone(),
+                dir_path: path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+                file_name: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                stem: crate::formats::normalized_stem(path),
+                extension,
+                format_category,
+                size: meta.len(),
+                modified_time: crate::scanner::extract_modified_time_nanos(&meta),
+            };
+            rows.push(IndexedPhoto {
+                entry,
+                metadata: insp.metadata,
+                partial_hash: insp.partial_hash,
+                full_hash: full,
+            });
+        }
+        let n = rows.len();
+        // Keep last_seen_scan_id at the latest scan so the next prune does not drop them.
+        let scan_id: i64 = self
+            .conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM scans", [], |r| r.get(0))
+            .unwrap_or(0);
+        self.batch_upsert_indexed(&rows, scan_id)?;
+        Ok(n)
     }
 
     /// Record the start of a new scan and return its monotonic `scan_id`.

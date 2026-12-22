@@ -1,5 +1,5 @@
 #!/bin/sh
-# Apply updated DSM 7 upgrade wizard values to config.env while preserving photos.db
+# Apply DSM 7 upgrade wizard values to config.env while preserving photos.db, settings and the journal
 CONFIG_FILE="${SYNOPKG_PKGVAR}/config.env"
 PORT="${wizard_port:-8088}"
 THREADS="${wizard_io_threads:-2}"
@@ -7,18 +7,30 @@ VOL="${wizard_volume:-/volume1}"
 SHARE="${wizard_share_name:-photo}"
 ROOT_PATH="${VOL}/${SHARE}"
 
-# Ensure Btrfs Copy-on-Write (No-CoW) is disabled on the package var directory for future DB/WAL files.
+# Disable Btrfs Copy-on-Write (No-CoW) on the package var directory before SQLite creates photos.db.
+# Non-fatal on ext4 or if chattr is unavailable.
 if command -v chattr >/dev/null 2>&1 && [ -d "${SYNOPKG_PKGVAR}" ]; then
     chattr +C "${SYNOPKG_PKGVAR}" 2>/dev/null || true
 fi
 
-if [ -n "${wizard_share_name}" ]; then
-    cat > "${CONFIG_FILE}" <<EOF
-# PhotoCatalog configuration (Read-Only NAS Scanner)
-# DSM 7 data-share resource worker grants the "PhotoCatalog" account READ-ONLY access.
+if [ ! -f "${CONFIG_FILE}" ] || [ -n "${wizard_share_name}" ]; then
+    # Keep an existing access key if the wizard left it empty.
+    KEY="${wizard_access_key}"
+    if [ -z "${KEY}" ] && [ -f "${CONFIG_FILE}" ]; then
+        KEY=$( ACCESS_KEY=""; . "${CONFIG_FILE}"; printf '%s' "${ACCESS_KEY}" )
+    fi
+    # Escape characters that are special inside a double-quoted shell string.
+    KEY_ESC=$(printf '%s' "${KEY}" | sed 's/[\\"$`]/\\&/g')
+    umask 077
+    cat > "${CONFIG_FILE}" <<CFG
+# PhotoCatalog configuration
+# The package runs as root (sorting, duplicate moves, pausing Synology indexing).
+# Photos are never deleted; every move is journaled and can be undone in the Web UI.
 BIND_ADDR="0.0.0.0:${PORT}"
 IO_THREADS="${THREADS}"
 SCAN_ROOTS="${ROOT_PATH}"
-EOF
+ACCESS_KEY="${KEY_ESC}"
+CFG
+    chmod 600 "${CONFIG_FILE}"
 fi
 exit 0
