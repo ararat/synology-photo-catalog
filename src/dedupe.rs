@@ -269,7 +269,16 @@ pub fn quarantine(db_path: &Path, s: &Settings, roots: &[PathBuf], ctx: &JobCtx)
         } else {
             match std::fs::symlink_metadata(&src) {
                 Ok(m) if m.is_file() && m.len() == size as u64
-                    && Some(crate::scanner::extract_modified_time_nanos(&m)) == vmtime => None,
+                    && Some(crate::scanner::extract_modified_time_nanos(&m)) == vmtime =>
+                {
+                    // Size and mtime can be put back by tools (rsync -t, touch -r, photo
+                    // apps), so compare every byte again right before the move.
+                    match compare_files(Path::new(&keep), &src) {
+                        Ok(CompareResult::Identical { bytes }) if bytes == size as u64 => None,
+                        Ok(_) => Some("bytes differ from the keeper at move time".into()),
+                        Err(e) => Some(format!("re-check failed: {:#}", e)),
+                    }
+                }
                 Ok(_) => Some("duplicate changed since verification".into()),
                 Err(_) => Some("duplicate no longer exists".into()),
             }

@@ -114,6 +114,35 @@ dist/PhotoCatalog-0.1.x-apollolake.spk
 
 ---
 
+## Testing
+
+```bash
+cargo test                                  # everything
+tests/fixtures/fetch-real-samples.sh        # once: ~45 MB of CC0 camera files (gitignored)
+REQUIRE_REAL_FIXTURES=1 cargo test --test real_image_tests
+```
+
+| Suite | What it covers |
+|---|---|
+| unit tests (`src/*`) | globs and patterns, name sanitising, date parsing and fallbacks, templates, rules, AI reply parsing, `/proc` parsing |
+| `tests/integration_tests.rs` | scanner, exact and cross-format duplicates, incremental re-scan, exports |
+| `tests/organizer_tests.rs` | sort → execute → undo, duplicate classify → verify → move → undo, incoming folder, access key, never overwriting, share boundary and symlink refusal |
+| `tests/real_image_tests.rs` | **adversarial tests on real JPEG and RAW files** (see below) |
+
+`real_image_tests` uses 5 real JPEGs (Fujifilm, Canon, Samsung with orientation 6, two iPhone shots of the same scene) and 4 RAWs (Canon CR2, Nikon NEF, Sony ARW, Leica DNG). The JPEGs are CC0 from Wikimedia Commons and the RAWs are CC0 from raw.pixls.us. From these files it builds true duplicates and false duplicates, then checks that only the true ones move:
+
+- **Bit flips:** one bit flipped at byte 0, inside the EXIF header, at the 64 KB / 16 KB hash windows, at 1 MiB read-block boundaries, in the middle and in the last byte. Truncated by one byte and appended by one byte. Files that are exact multiples of 1 MiB, and empty files.
+- **Same picture, different bytes:** an EXIF-only edit of the same length (so the size is the same), a re-encoded copy, and a different shot of the same scene.
+- **A lying catalog:** a copy is changed with its size and modified time put back, so the incremental scan keeps the old hash. Verification must catch it.
+- **Changes after verification:** the duplicate or the keeper is changed after verification (modified time put back), or the keeper is deleted. Nothing may move.
+- **Hardlinks** of a real RAW, and **name clashes** by case or Unicode normalisation (NFC vs NFD) when moving. Nothing may be overwritten.
+- **Crash recovery:** an interrupted cross-volume copy (partial file is cleaned up, source kept) and a finished-but-unjournaled rename.
+- **Real metadata:** EXIF dates and camera read from every sample, a thumbnail for every JPEG and RAW, orientation applied, damaged files (truncated, zeroed, garbage, empty) fail without a panic, and the sort plan files each photo under its EXIF year.
+
+Without the samples these tests print a notice and pass. Set `REQUIRE_REAL_FIXTURES=1` (e.g. in CI) to make that a failure.
+
+---
+
 ## Local Development & CLI Usage
 
 ```bash

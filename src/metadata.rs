@@ -110,7 +110,13 @@ pub fn inspect_file_header(path: &Path, file_size: u64) -> Result<HeaderInspecti
 
 fn parse_exif_into(buf: &[u8], meta: &mut PhotoMetadata) {
     let mut cursor = Cursor::new(buf);
-    let exif_data = match exif::Reader::new().read_from_container(&mut cursor) {
+    // Header-only buffer: TIFF-based RAWs (CR2 especially) point to IFDs past the
+    // 64 KB we read. Keep whatever was parsed instead of discarding everything.
+    let exif_data = match exif::Reader::new()
+        .continue_on_error(true)
+        .read_from_container(&mut cursor)
+        .or_else(|e| e.distill_partial_result(|_| {}))
+    {
         Ok(e) => e,
         Err(_) => return,
     };
